@@ -10,7 +10,7 @@ Status: **Proposed.** Each integration is an adapter behind a port owned by one 
 Signing in with Google never authorizes Gmail; linking KAuth never authorizes other KWork resources (AUTH-KAUTH-006).
 
 ## Email (INT-MAIL)
-Distinguish: (1) internal messaging, (2) transactional email (**decision 2026-12-27: Cloudflare Email Service / Email Sending**, see below; SPF/DKIM/DMARC on our sending domain), (3) external mailbox integration (Gmail/Graph/IMAP sync), (4) hosted mailboxes — **out of scope**; would require MX, SMTP/IMAP servers, spam filtering, reputation management and mail storage. No claim of full email hosting is made.
+Distinguish: (1) internal messaging, (2) transactional email (**decision 2026-12-27: Cloudflare Email Service / Email Sending**, see below; SPF/DKIM/DMARC on our sending domain), (3) external mailbox integration (Gmail/Graph/IMAP sync), (4) hosted mailboxes — **in scope since 2026-12-27** (owner goal: replace Outlook and Exchange). Delivered by an adopted mail engine, not by this integration layer: see [hosted mail and calendar](../20-replacement/hosted-mail-and-calendar.md) and [ADR-017](../18-decisions/adr/adr-017-hosted-mail-and-calendar-engine.md).
 
 ### Transactional email via Cloudflare (Verified from developers.cloudflare.com/email-service, 2026-12-27)
 - Email Sending is **Beta**. It can send through a Workers binding, a REST API or authenticated SMTP. The backend uses the REST API: `POST https://api.cloudflare.com/client/v4/accounts/{account_id}/email/sending/send` with `Authorization: Bearer <API_TOKEN>` and a JSON body (`to`, `from`, `subject`, `html`, `text`; optional `cc`, `bcc`, `replyTo`, `attachments`, `headers`). Messages are limited to 25 MiB including attachments.

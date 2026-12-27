@@ -13,6 +13,10 @@ Status: **Proposed.** Phase 0 is new: ADR-002 chose Blood + PostgreSQL, but viab
 | 6 Monetization | Plans, subscriptions, SePay webhook, invoices, quotas | 2 | Paid flow with reconciliation | Reconciliation gaps | Idempotent webhook tests |
 | 7 AI | Provider abstraction, metering, assistant, RAG | 2,6 | Quotas + analytics | Data leakage via retrieval | Permission-filtered retrieval tests |
 | 8 Enterprise | Org SSO hardening, SCIM evaluation, passkeys/MFA, compliance, DR | 2 | Enterprise features | Provider variance | Customer pilots |
+| 9 Replacement foundations | Collect company numbers; evaluate the mail engine (ADR-017), SFU and egress benchmarks, office editor fidelity; legal review of Vietnamese data and telecom rules; choose hosting | 0 | Signed ADR-017/019, benchmark report, sizing, legal memo | Candidate engines fail evaluation; no company inputs | Each evaluation item passes or has a fallback |
+| 10 Hosted mail and calendar | Mail engine deployment, domains, directory provisioning, JMAP web client, shared mailboxes, calendar with iMIP, deliverability warm-up | 2, 9 | Pilot group on KSocial mail | Reputation, tenant isolation | Pilot sends and receives for 4 weeks with clean DMARC reports |
+| 11 Compliance and migration | Retention, hold, eDiscovery, DLP; migration tooling and waves; mobile apps | 10 | Company migrated in waves | Data loss, adoption | Waves complete with rollback proven; sign-off to retire Microsoft 365 |
+| 12 Calling (optional) | PSTN via SIP bridge per ADR-018 | 4, legal | Calling pilot | Licensing | Only after legal and carrier inputs |
 
 ## Scale tiers and phases
 Tiers are defined in [non-functional-requirements](../03-product-requirements/non-functional-requirements.md).

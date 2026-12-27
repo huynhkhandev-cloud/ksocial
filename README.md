@@ -16,6 +16,8 @@ KSocial is a multi-tenant SaaS platform for team messaging, shared workspaces an
 
 > **Status: pre-alpha.** Sign-in, sessions and the application shell work end to end in memory. Persistence, provider callbacks, messaging and everything else on the roadmap are not built yet. See [What works today](#what-works-today).
 
+**Goal:** replace Microsoft Teams and Outlook for a company. What that requires, and what is still missing, is in the [replacement program](docs/20-replacement/README.md).
+
 ## What works today
 
 | Area | State |

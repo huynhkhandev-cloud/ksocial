@@ -26,3 +26,7 @@ All "Verified" entries were fetched on 2026-12-27. Page content was treated as d
 ## Not researched
 
 Pricing for SFU/TURN hosting, AI provider terms, GDPR/Vietnamese PDPL legal text. No legal-compliance claim is made anywhere in this documentation.
+
+
+## Teams and Outlook replacement research (2026-12-27)
+See the [research log](../20-replacement/research-log.md) for sources, verification level and open questions.
