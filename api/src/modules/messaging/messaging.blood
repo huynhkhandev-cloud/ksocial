@@ -1,0 +1,444 @@
+namespace ksocial.messaging
+
+@derive(std.Json)
+pub struct Conversation {
+    id: str
+    tenant_id: str
+    kind: str
+    name: str
+    topic: str
+    is_private: bool
+    created_by: str
+    last_seq: u64
+    created_at: u64
+    updated_at: u64
+}
+
+@derive(std.Json)
+pub struct ConversationMember {
+    tenant_id: str
+    conversation_id: str
+    user_id: str
+    role: str
+    joined_at: u64
+}
+
+@derive(std.Json)
+pub struct Message {
+    id: str
+    tenant_id: str
+    conversation_id: str
+    seq: u64
+    sender_id: str
+    client_message_id: str
+    body: str
+    attachment_file_ids: Vec<str>
+    edited_at: u64
+    deleted_at: u64
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct Reaction {
+    tenant_id: str
+    conversation_id: str
+    message_id: str
+    user_id: str
+    emoji: str
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct ReadMarker {
+    tenant_id: str
+    conversation_id: str
+    user_id: str
+    last_read_seq: u64
+    updated_at: u64
+}
+
+pub struct MessagingStore {
+    conversations: Vec<Conversation>
+    members: Vec<ConversationMember>
+    messages: Vec<Message>
+    reactions: Vec<Reaction>
+    read_markers: Vec<ReadMarker>
+}
+
+pub fn MessagingStore.new() -> MessagingStore {
+    MessagingStore {
+        conversations: []
+        members: []
+        messages: []
+        reactions: []
+        read_markers: []
+    }
+}
+
+fn clone_conv(c: Conversation) -> Conversation {
+    Conversation {
+        id: c.id.clone(), tenant_id: c.tenant_id.clone(), kind: c.kind.clone(),
+        name: c.name.clone(), topic: c.topic.clone(), is_private: c.is_private,
+        created_by: c.created_by.clone(), last_seq: c.last_seq, created_at: c.created_at, updated_at: c.updated_at
+    }
+}
+
+fn clone_msg(m: Message) -> Message {
+    let files: Vec<str> = []
+    for f in m.attachment_file_ids { files.push(f.clone()) }
+    Message {
+        id: m.id.clone(), tenant_id: m.tenant_id.clone(), conversation_id: m.conversation_id.clone(),
+        seq: m.seq, sender_id: m.sender_id.clone(), client_message_id: m.client_message_id.clone(),
+        body: m.body.clone(), attachment_file_ids: files,
+        edited_at: m.edited_at, deleted_at: m.deleted_at, created_at: m.created_at
+    }
+}
+
+pub fn MessagingStore.is_member(s: MessagingStore, tenant_id: str, conversation_id: str, user_id: str) -> bool {
+    for m in s.members {
+        if m.tenant_id == tenant_id && m.conversation_id == conversation_id && m.user_id == user_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Create DM, group, or channel inside a verified `TenantContext` (MSG-FR-001).
+pub fn MessagingStore.create_conversation(
+    mut s: MessagingStore,
+    ctx: ksocial.kernel.TenantContext,
+    kind: str,
+    name: str,
+    topic: str,
+    is_private: bool,
+    member_ids: Vec<str>,
+    now: u64,
+) -> Result<Conversation, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if kind != "dm" && kind != "group" && kind != "channel" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_kind", "kind must be dm, group, or channel"))
+    }
+    let cid = ksocial.kernel.new_uuid_v7()
+    let conv = Conversation {
+        id: cid.clone()
+        tenant_id: ctx.tenant_id.clone()
+        kind: kind.clone()
+        name: name.trim()
+        topic: topic.trim()
+        is_private
+        created_by: ctx.user_id.clone()
+        last_seq: 0
+        created_at: now
+        updated_at: now
+    }
+    let out = clone_conv(conv)
+    s.conversations.push(conv)
+    // Creator is owner of the conversation
+    s.members.push(ConversationMember {
+        tenant_id: ctx.tenant_id.clone()
+        conversation_id: cid.clone()
+        user_id: ctx.user_id.clone()
+        role: "owner"
+        joined_at: now
+    })
+    for uid in member_ids {
+        if uid != ctx.user_id && uid != "" && !s.is_member(ctx.tenant_id, cid, uid) {
+            s.members.push(ConversationMember {
+                tenant_id: ctx.tenant_id.clone()
+                conversation_id: cid.clone()
+                user_id: uid.clone()
+                role: "member"
+                joined_at: now
+            })
+        }
+    }
+    .Ok(out)
+}
+
+pub fn MessagingStore.list_conversations(s: MessagingStore, ctx: ksocial.kernel.TenantContext) -> Vec<Conversation> {
+    let out: Vec<Conversation> = []
+    for c in s.conversations {
+        if c.tenant_id == ctx.tenant_id {
+            if !c.is_private || s.is_member(ctx.tenant_id, c.id, ctx.user_id) {
+                out.push(clone_conv(c))
+            }
+        }
+    }
+    out
+}
+
+/// Return IDs of all conversations readable by `ctx.user_id` in `ctx.tenant_id` (used by search & AI RAG, BR-009).
+pub fn MessagingStore.readable_conversation_ids(s: MessagingStore, ctx: ksocial.kernel.TenantContext) -> Vec<str> {
+    let ids: Vec<str> = []
+    for c in s.conversations {
+        if c.tenant_id == ctx.tenant_id && (!c.is_private || s.is_member(ctx.tenant_id, c.id, ctx.user_id)) {
+            ids.push(c.id.clone())
+        }
+    }
+    ids
+}
+
+pub fn MessagingStore.add_member(mut s: MessagingStore, ctx: ksocial.kernel.TenantContext, conv_id: str, target_user_id: str, now: u64) -> Result<(), ksocial.kernel.AppError> {
+    if !s.is_member(ctx.tenant_id, conv_id, ctx.user_id) {
+        return .Err(ksocial.kernel.AppError.forbidden("not_a_member", "must be a conversation member"))
+    }
+    if s.is_member(ctx.tenant_id, conv_id, target_user_id) { return .Ok(()) }
+    s.members.push(ConversationMember {
+        tenant_id: ctx.tenant_id.clone()
+        conversation_id: conv_id.clone()
+        user_id: target_user_id.clone()
+        role: "member"
+        joined_at: now
+    })
+    .Ok(())
+}
+
+pub fn MessagingStore.remove_member(mut s: MessagingStore, ctx: ksocial.kernel.TenantContext, conv_id: str, target_user_id: str) -> Result<(), ksocial.kernel.AppError> {
+    if !s.is_member(ctx.tenant_id, conv_id, ctx.user_id) {
+        return .Err(ksocial.kernel.AppError.forbidden("not_a_member", "must be a conversation member"))
+    }
+    let kept: Vec<ConversationMember> = []
+    for m in s.members {
+        if !(m.tenant_id == ctx.tenant_id && m.conversation_id == conv_id && m.user_id == target_user_id) {
+            kept.push(ConversationMember {
+                tenant_id: m.tenant_id.clone(), conversation_id: m.conversation_id.clone(),
+                user_id: m.user_id.clone(), role: m.role.clone(), joined_at: m.joined_at
+            })
+        }
+    }
+    s.members = kept
+    .Ok(())
+}
+
+/// Send message: checks membership, dedupes by `client_message_id`, assigns monotonic `seq`, persists first (docs/12-realtime).
+pub fn MessagingStore.send_message(
+    mut s: MessagingStore,
+    ctx: ksocial.kernel.TenantContext,
+    conv_id: str,
+    client_message_id: str,
+    body: str,
+    attachment_file_ids: Vec<str>,
+    now: u64,
+) -> Result<Message, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if !s.is_member(ctx.tenant_id, conv_id, ctx.user_id) {
+        return .Err(ksocial.kernel.AppError.forbidden("not_a_member", "cannot publish to a conversation you are not a member of"))
+    }
+    if body.trim() == "" && attachment_file_ids.len() == 0 {
+        return .Err(ksocial.kernel.AppError.bad_request("empty_message", "message body or attachment required"))
+    }
+    // Idempotency / dedupe on (tenant, conv, sender, client_message_id)
+    if client_message_id != "" {
+        for existing in s.messages {
+            if existing.tenant_id == ctx.tenant_id && existing.conversation_id == conv_id && existing.sender_id == ctx.user_id && existing.client_message_id == client_message_id {
+                return .Ok(clone_msg(existing))
+            }
+        }
+    }
+    // Assign monotonic per-conversation sequence
+    let next_seq: u64 = 0
+    let i: u64 = 0
+    while i < s.conversations.len() {
+        if s.conversations[i].id == conv_id && s.conversations[i].tenant_id == ctx.tenant_id {
+            next_seq = s.conversations[i].last_seq + 1
+            s.conversations[i].last_seq = next_seq
+            s.conversations[i].updated_at = now
+        }
+        i = i + 1
+    }
+    if next_seq == 0 {
+        return .Err(ksocial.kernel.AppError.not_found("conversation_not_found", "conversation not found"))
+    }
+    let files: Vec<str> = []
+    for f in attachment_file_ids { files.push(f.clone()) }
+    let msg = Message {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: ctx.tenant_id.clone()
+        conversation_id: conv_id.clone()
+        seq: next_seq
+        sender_id: ctx.user_id.clone()
+        client_message_id: client_message_id.clone()
+        body: body.clone()
+        attachment_file_ids: files
+        edited_at: 0
+        deleted_at: 0
+        created_at: now
+    }
+    let out = clone_msg(msg)
+    s.messages.push(msg)
+    .Ok(out)
+}
+
+/// List messages for a conversation with optional `after_seq` backfill for WebSocket reconnects.
+pub fn MessagingStore.list_messages(
+    s: MessagingStore,
+    ctx: ksocial.kernel.TenantContext,
+    conv_id: str,
+    after_seq: u64,
+    limit: u64,
+) -> Result<Vec<Message>, ksocial.kernel.AppError> {
+    if !s.is_member(ctx.tenant_id, conv_id, ctx.user_id) {
+        return .Err(ksocial.kernel.AppError.forbidden("not_a_member", "cannot read conversation"))
+    }
+    let out: Vec<Message> = []
+    for m in s.messages {
+        if m.tenant_id == ctx.tenant_id && m.conversation_id == conv_id && m.seq > after_seq && m.deleted_at == 0 {
+            if out.len() < limit {
+                out.push(clone_msg(m))
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn MessagingStore.edit_message(mut s: MessagingStore, ctx: ksocial.kernel.TenantContext, conv_id: str, msg_id: str, new_body: str, now: u64) -> Result<Message, ksocial.kernel.AppError> {
+    if new_body.trim() == "" { return .Err(ksocial.kernel.AppError.bad_request("empty_message", "body required")) }
+    let i: u64 = 0
+    while i < s.messages.len() {
+        if s.messages[i].tenant_id == ctx.tenant_id && s.messages[i].conversation_id == conv_id && s.messages[i].id == msg_id && s.messages[i].deleted_at == 0 {
+            if s.messages[i].sender_id != ctx.user_id {
+                return .Err(ksocial.kernel.AppError.forbidden("not_sender", "only the sender can edit a message"))
+            }
+            s.messages[i].body = new_body.clone()
+            s.messages[i].edited_at = now
+            return .Ok(clone_msg(s.messages[i]))
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("message_not_found", "message not found"))
+}
+
+pub fn MessagingStore.delete_message(mut s: MessagingStore, ctx: ksocial.kernel.TenantContext, conv_id: str, msg_id: str, now: u64) -> Result<(), ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.messages.len() {
+        if s.messages[i].tenant_id == ctx.tenant_id && s.messages[i].conversation_id == conv_id && s.messages[i].id == msg_id && s.messages[i].deleted_at == 0 {
+            if s.messages[i].sender_id != ctx.user_id && ctx.role != "owner" && ctx.role != "admin" {
+                return .Err(ksocial.kernel.AppError.forbidden("forbidden", "cannot delete another user's message"))
+            }
+            s.messages[i].deleted_at = now
+            s.messages[i].body = ""
+            return .Ok(())
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("message_not_found", "message not found"))
+}
+
+pub fn MessagingStore.add_reaction(mut s: MessagingStore, ctx: ksocial.kernel.TenantContext, conv_id: str, msg_id: str, emoji: str, now: u64) -> Result<Reaction, ksocial.kernel.AppError> {
+    if !s.is_member(ctx.tenant_id, conv_id, ctx.user_id) {
+        return .Err(ksocial.kernel.AppError.forbidden("not_a_member", "must be a member"))
+    }
+    if emoji.trim() == "" || emoji.len() > 32 {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_emoji", "invalid reaction emoji"))
+    }
+    for r in s.reactions {
+        if r.tenant_id == ctx.tenant_id && r.message_id == msg_id && r.user_id == ctx.user_id && r.emoji == emoji {
+            return .Ok(Reaction {
+                tenant_id: r.tenant_id.clone(), conversation_id: r.conversation_id.clone(),
+                message_id: r.message_id.clone(), user_id: r.user_id.clone(), emoji: r.emoji.clone(), created_at: r.created_at
+            })
+        }
+    }
+    let rec = Reaction {
+        tenant_id: ctx.tenant_id.clone(), conversation_id: conv_id.clone(),
+        message_id: msg_id.clone(), user_id: ctx.user_id.clone(), emoji: emoji.clone(), created_at: now
+    }
+    let copy = Reaction {
+        tenant_id: rec.tenant_id.clone(), conversation_id: rec.conversation_id.clone(),
+        message_id: rec.message_id.clone(), user_id: rec.user_id.clone(), emoji: rec.emoji.clone(), created_at: now
+    }
+    s.reactions.push(rec)
+    .Ok(copy)
+}
+
+pub fn MessagingStore.remove_reaction(mut s: MessagingStore, ctx: ksocial.kernel.TenantContext, conv_id: str, msg_id: str, emoji: str) -> Result<(), ksocial.kernel.AppError> {
+    if !s.is_member(ctx.tenant_id, conv_id, ctx.user_id) {
+        return .Err(ksocial.kernel.AppError.forbidden("not_a_member", "must be a member"))
+    }
+    let kept: Vec<Reaction> = []
+    for r in s.reactions {
+        if !(r.tenant_id == ctx.tenant_id && r.conversation_id == conv_id && r.message_id == msg_id && r.user_id == ctx.user_id && r.emoji == emoji) {
+            kept.push(Reaction {
+                tenant_id: r.tenant_id.clone(), conversation_id: r.conversation_id.clone(),
+                message_id: r.message_id.clone(), user_id: r.user_id.clone(), emoji: r.emoji.clone(), created_at: r.created_at
+            })
+        }
+    }
+    s.reactions = kept
+    .Ok(())
+}
+
+/// Update per-user read receipt (`last_read_seq` advances monotonically, MSG-FR-002).
+pub fn MessagingStore.mark_read(mut s: MessagingStore, ctx: ksocial.kernel.TenantContext, conv_id: str, seq: u64, now: u64) -> Result<ReadMarker, ksocial.kernel.AppError> {
+    if !s.is_member(ctx.tenant_id, conv_id, ctx.user_id) {
+        return .Err(ksocial.kernel.AppError.forbidden("not_a_member", "must be a member"))
+    }
+    let i: u64 = 0
+    while i < s.read_markers.len() {
+        if s.read_markers[i].tenant_id == ctx.tenant_id && s.read_markers[i].conversation_id == conv_id && s.read_markers[i].user_id == ctx.user_id {
+            if seq > s.read_markers[i].last_read_seq {
+                s.read_markers[i].last_read_seq = seq
+                s.read_markers[i].updated_at = now
+            }
+            let rm = s.read_markers[i]
+            return .Ok(ReadMarker {
+                tenant_id: rm.tenant_id.clone(), conversation_id: rm.conversation_id.clone(),
+                user_id: rm.user_id.clone(), last_read_seq: rm.last_read_seq, updated_at: rm.updated_at
+            })
+        }
+        i = i + 1
+    }
+    let rm = ReadMarker {
+        tenant_id: ctx.tenant_id.clone(), conversation_id: conv_id.clone(),
+        user_id: ctx.user_id.clone(), last_read_seq: seq, updated_at: now
+    }
+    let copy = ReadMarker {
+        tenant_id: rm.tenant_id.clone(), conversation_id: rm.conversation_id.clone(),
+        user_id: rm.user_id.clone(), last_read_seq: seq, updated_at: now
+    }
+    s.read_markers.push(rm)
+    .Ok(copy)
+}
+
+/// Search messages only within conversations the caller is authorized to read (used by `search` & `ai`, BR-009).
+pub fn MessagingStore.search_permitted_messages(s: MessagingStore, ctx: ksocial.kernel.TenantContext, needle: str, limit: u64) -> Vec<Message> {
+    let q = ksocial.identity.normalize_email(needle)
+    let allowed = s.readable_conversation_ids(ctx)
+    let out: Vec<Message> = []
+    for m in s.messages {
+        if m.tenant_id == ctx.tenant_id && m.deleted_at == 0 && allowed.contains(m.conversation_id) {
+            let body_l = ksocial.identity.normalize_email(m.body)
+            if q == "" || body_l.contains(q) {
+                if out.len() < limit { out.push(clone_msg(m)) }
+            }
+        }
+    }
+    out
+}
+
+test "messaging enforces membership, monotonic sequencing, clientMessageId dedupe, and backfill" {
+    provide { std.sys.Host } {
+        let ms = MessagingStore.new()
+        let ctx_a = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u1", role: "member", correlation_id: "c1" }
+        let ctx_b = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u2", role: "member", correlation_id: "c2" }
+        let ctx_stranger = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u3", role: "member", correlation_id: "c3" }
+
+        let c_res = ms.create_conversation(ctx_a, "group", "Eng", "Backend", true, ["u2"], 100)
+        let cid = match c_res { .Ok(c) => c.id, .Err(_) => "" }
+
+        let m1 = ms.send_message(ctx_a, cid, "cli-1", "hello", [], 101)
+        let m1_dup = ms.send_message(ctx_a, cid, "cli-1", "hello", [], 102)
+        let m2 = ms.send_message(ctx_b, cid, "cli-2", "world", [], 103)
+        let s1 = match m1 { .Ok(m) => m.seq, .Err(_) => 0 }
+        let s1d = match m1_dup { .Ok(m) => m.seq, .Err(_) => 0 }
+        let s2 = match m2 { .Ok(m) => m.seq, .Err(_) => 0 }
+        assert s1 == 1 && s1d == 1 && s2 == 2
+
+        // Non-member cannot publish or read
+        assert ms.send_message(ctx_stranger, cid, "cli-3", "intrude", [], 104) is .Err(_)
+        assert ms.list_messages(ctx_stranger, cid, 0, 50) is .Err(_)
+
+        // Backfill after seq=1 returns only seq=2
+        let back = ms.list_messages(ctx_b, cid, 1, 50)
+        let back_len = match back { .Ok(v) => v.len(), .Err(_) => 0 }
+        assert back_len == 1
+    }
+}

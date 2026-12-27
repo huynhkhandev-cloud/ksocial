@@ -1,0 +1,188 @@
+namespace ksocial.presence
+
+/// Ephemeral presence entry (TTL-backed in cache, no DB writes — MSG-FR-003).
+@derive(std.Json)
+pub struct PresenceEntry {
+    tenant_id: str
+    user_id: str
+    status: str
+    updated_at: u64
+    expires_at: u64
+}
+
+/// Ephemeral typing indicator (10s TTL).
+@derive(std.Json)
+pub struct TypingIndicator {
+    tenant_id: str
+    conversation_id: str
+    user_id: str
+    expires_at: u64
+}
+
+/// Realtime fan-out event delivered over WebSocket or SSE fallback (docs/12-realtime).
+@derive(std.Json)
+pub struct RealtimeEvent {
+    seq: u64
+    tenant_id: str
+    conversation_id: str
+    event_type: str
+    payload_json: str
+    at: u64
+}
+
+pub struct RealtimeBroker {
+    presence: Vec<PresenceEntry>
+    typing: Vec<TypingIndicator>
+    events: Vec<RealtimeEvent>
+    next_seq: u64
+}
+
+pub fn RealtimeBroker.new() -> RealtimeBroker {
+    RealtimeBroker {
+        presence: []
+        typing: []
+        events: []
+        next_seq: 1
+    }
+}
+
+pub fn RealtimeBroker.set_presence(mut b: RealtimeBroker, ctx: ksocial.kernel.TenantContext, status: str, now: u64) -> Result<PresenceEntry, ksocial.kernel.AppError> {
+    if status != "online" && status != "away" && status != "dnd" && status != "offline" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_status", "status must be online, away, dnd, or offline"))
+    }
+    let ttl: u64 = if status == "offline" { 0 } else { 120 }
+    let i: u64 = 0
+    while i < b.presence.len() {
+        if b.presence[i].tenant_id == ctx.tenant_id && b.presence[i].user_id == ctx.user_id {
+            b.presence[i].status = status.clone()
+            b.presence[i].updated_at = now
+            b.presence[i].expires_at = now + ttl
+            let p = b.presence[i]
+            return .Ok(PresenceEntry { tenant_id: p.tenant_id.clone(), user_id: p.user_id.clone(), status: p.status.clone(), updated_at: p.updated_at, expires_at: p.expires_at })
+        }
+        i = i + 1
+    }
+    let entry = PresenceEntry {
+        tenant_id: ctx.tenant_id.clone(), user_id: ctx.user_id.clone(), status: status.clone(),
+        updated_at: now, expires_at: now + ttl
+    }
+    let copy = PresenceEntry {
+        tenant_id: entry.tenant_id.clone(), user_id: entry.user_id.clone(), status: entry.status.clone(),
+        updated_at: now, expires_at: now + ttl
+    }
+    b.presence.push(entry)
+    .Ok(copy)
+}
+
+pub fn RealtimeBroker.list_active_presence(b: RealtimeBroker, ctx: ksocial.kernel.TenantContext, now: u64) -> Vec<PresenceEntry> {
+    let out: Vec<PresenceEntry> = []
+    for p in b.presence {
+        if p.tenant_id == ctx.tenant_id && p.status != "offline" && p.expires_at >= now {
+            out.push(PresenceEntry {
+                tenant_id: p.tenant_id.clone(), user_id: p.user_id.clone(), status: p.status.clone(),
+                updated_at: p.updated_at, expires_at: p.expires_at
+            })
+        }
+    }
+    out
+}
+
+pub fn RealtimeBroker.set_typing(mut b: RealtimeBroker, ctx: ksocial.kernel.TenantContext, conversation_id: str, now: u64) {
+    let exp = now + 10
+    let i: u64 = 0
+    while i < b.typing.len() {
+        if b.typing[i].tenant_id == ctx.tenant_id && b.typing[i].conversation_id == conversation_id && b.typing[i].user_id == ctx.user_id {
+            b.typing[i].expires_at = exp
+            return
+        }
+        i = i + 1
+    }
+    b.typing.push(TypingIndicator {
+        tenant_id: ctx.tenant_id.clone(), conversation_id: conversation_id.clone(),
+        user_id: ctx.user_id.clone(), expires_at: exp
+    })
+}
+
+pub fn RealtimeBroker.publish(mut b: RealtimeBroker, tenant_id: str, conversation_id: str, event_type: str, payload_json: str, now: u64) -> u64 {
+    let seq = b.next_seq
+    b.next_seq = b.next_seq + 1
+    b.events.push(RealtimeEvent {
+        seq
+        tenant_id: tenant_id.clone()
+        conversation_id: conversation_id.clone()
+        event_type: event_type.clone()
+        payload_json: payload_json.clone()
+        at: now
+    })
+    // Keep ring buffer bounded to last 5000 events in memory
+    if b.events.len() > 5000 {
+        let trimmed: Vec<RealtimeEvent> = []
+        let start = b.events.len() - 4000
+        let i: u64 = start
+        while i < b.events.len() {
+            let e = b.events[i]
+            trimmed.push(RealtimeEvent {
+                seq: e.seq, tenant_id: e.tenant_id.clone(), conversation_id: e.conversation_id.clone(),
+                event_type: e.event_type.clone(), payload_json: e.payload_json.clone(), at: e.at
+            })
+            i = i + 1
+        }
+        b.events = trimmed
+    }
+    seq
+}
+
+/// Return realtime events filtered by tenant and permitted conversations since `after_seq`.
+pub fn RealtimeBroker.events_for_user(
+    b: RealtimeBroker,
+    tenant_id: str,
+    allowed_conv_ids: Vec<str>,
+    after_seq: u64,
+    limit: u64,
+) -> Vec<RealtimeEvent> {
+    let out: Vec<RealtimeEvent> = []
+    for e in b.events {
+        if e.tenant_id == tenant_id && e.seq > after_seq {
+            if e.conversation_id == "" || allowed_conv_ids.contains(e.conversation_id) {
+                if out.len() < limit {
+                    out.push(RealtimeEvent {
+                        seq: e.seq, tenant_id: e.tenant_id.clone(), conversation_id: e.conversation_id.clone(),
+                        event_type: e.event_type.clone(), payload_json: e.payload_json.clone(), at: e.at
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Format realtime events as Server-Sent Events (SSE) payload (fallback for WebSocket).
+pub fn format_sse_stream(events: Vec<RealtimeEvent>) -> str {
+    let out = ""
+    for e in events {
+        out.push("id: ${e.seq}\n")
+        out.push("event: ${e.event_type}\n")
+        out.push("data: ${e.payload_json}\n\n")
+    }
+    if out == "" {
+        return ": keep-alive\n\n"
+    }
+    out
+}
+
+test "presence ttl expires and realtime fan-out filters by tenant and conversation membership" {
+    let b = RealtimeBroker.new()
+    let ctx = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u1", role: "member", correlation_id: "c1" }
+    assert b.set_presence(ctx, "online", 100) is .Ok(_)
+    assert b.list_active_presence(ctx, 150).len() == 1
+    assert b.list_active_presence(ctx, 300).len() == 0
+
+    let _s1 = b.publish("t1", "conv1", "message.created", "{\"body\":\"hi\"}", 100)
+    let _s2 = b.publish("t1", "conv2", "message.created", "{\"body\":\"secret\"}", 101)
+    let _s3 = b.publish("t2", "conv1", "message.created", "{\"body\":\"other-tenant\"}", 102)
+
+    let evs = b.events_for_user("t1", ["conv1"], 0, 50)
+    assert evs.len() == 1
+    let sse = format_sse_stream(evs)
+    assert sse.contains("event: message.created")
+}
