@@ -1,0 +1,111 @@
+namespace ksocial.search
+
+@derive(std.Json)
+pub struct SearchHit {
+    resource_type: str
+    resource_id: str
+    title: str
+    snippet: str
+    created_at: u64
+}
+
+/// Permission-filtered cross-resource search within a verified `TenantContext` (multi-tenancy rule #3, BR-009).
+/// Never returns messages from private conversations the caller is not a member of, quarantined files, or foreign-tenant data.
+pub fn search_tenant(
+    ctx: ksocial.kernel.TenantContext,
+    query: str,
+    scope: str,
+    messaging: ksocial.messaging.MessagingStore,
+    files: ksocial.files.FilesStore,
+    meetings: ksocial.meetings.MeetingsStore,
+    ai: ksocial.ai.AiStore,
+    limit: u64,
+) -> Vec<SearchHit> {
+    let q = ksocial.identity.normalize_email(query)
+    let out: Vec<SearchHit> = []
+    let all = scope == "" || scope == "all"
+
+    if all || scope == "messages" {
+        let msgs = messaging.search_permitted_messages(ctx, query, limit)
+        for m in msgs {
+            if out.len() < limit {
+                out.push(SearchHit {
+                    resource_type: "message"
+                    resource_id: m.id.clone()
+                    title: "Message #${m.seq}"
+                    snippet: m.body.clone()
+                    created_at: m.created_at
+                })
+            }
+        }
+    }
+
+    if all || scope == "files" {
+        for f in files.list_files(ctx) {
+            if f.scan_status != "infected" && out.len() < limit {
+                let name_l = ksocial.identity.normalize_email(f.filename)
+                if q == "" || name_l.contains(q) {
+                    out.push(SearchHit {
+                        resource_type: "file"
+                        resource_id: f.id.clone()
+                        title: f.filename.clone()
+                        snippet: f.content_type.clone()
+                        created_at: f.created_at
+                    })
+                }
+            }
+        }
+    }
+
+    if all || scope == "meetings" {
+        for mt in meetings.list_meetings(ctx) {
+            if out.len() < limit {
+                let hay = ksocial.identity.normalize_email("${mt.title} ${mt.description}")
+                if q == "" || hay.contains(q) {
+                    out.push(SearchHit {
+                        resource_type: "meeting"
+                        resource_id: mt.id.clone()
+                        title: mt.title.clone()
+                        snippet: mt.description.clone()
+                        created_at: mt.created_at
+                    })
+                }
+            }
+        }
+    }
+
+    if all || scope == "knowledge" {
+        let readable = messaging.readable_conversation_ids(ctx)
+        for d in ai.permitted_documents(ctx, readable, query) {
+            if out.len() < limit {
+                out.push(SearchHit {
+                    resource_type: "knowledge"
+                    resource_id: d.id.clone()
+                    title: d.title.clone()
+                    snippet: d.content.clone()
+                    created_at: d.created_at
+                })
+            }
+        }
+    }
+
+    out
+}
+
+test "search enforces conversation membership and tenant isolation" {
+    provide { std.sys.Host } {
+        let ms = ksocial.messaging.MessagingStore.new()
+        let fs = ksocial.files.FilesStore.new()
+        let mts = ksocial.meetings.MeetingsStore.new()
+        let ai = ksocial.ai.AiStore.new()
+        let ctx1 = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u1", role: "member", correlation_id: "c1" }
+        let ctx2 = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u2", role: "member", correlation_id: "c2" }
+
+        let c_res = ms.create_conversation(ctx1, "group", "Exec", "", true, [], 100)
+        let cid = match c_res { .Ok(c) => c.id, .Err(_) => "" }
+        let _m = ms.send_message(ctx1, cid, "k1", "confidential roadmap", [], 101)
+
+        assert search_tenant(ctx1, "confidential", "messages", ms, fs, mts, ai, 20).len() == 1
+        assert search_tenant(ctx2, "confidential", "messages", ms, fs, mts, ai, 20).len() == 0
+    }
+}

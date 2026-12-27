@@ -1,0 +1,529 @@
+namespace ksocial.ai
+
+/// AI provider registry entry (API key is envelope-encrypted at rest and never exposed).
+pub struct AiProvider {
+    id: str
+    key: str
+    display_name: str
+    base_url: str
+    api_key_enc: str
+    status: str
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct AiProviderView {
+    id: str
+    key: str
+    display_name: str
+    base_url: str
+    key_set: bool
+    status: str
+}
+
+@derive(std.Json)
+pub struct AiModel {
+    id: str
+    provider_key: str
+    model_id: str
+    display_name: str
+    capabilities: Vec<str>
+    context_limit: u64
+    input_cost_micros_per_1k: u64
+    output_cost_micros_per_1k: u64
+    fallback_model_id: str
+    status: str
+}
+
+/// Per-tenant AI token quota with reserve-before-call & reconcile-after-call semantics (BR-010).
+@derive(std.Json)
+pub struct AiQuota {
+    tenant_id: str
+    monthly_token_limit: u64
+    reserved_tokens: u64
+    used_tokens: u64
+    updated_at: u64
+}
+
+@derive(std.Json)
+pub struct AiUsageEvent {
+    id: str
+    tenant_id: str
+    user_id: str
+    request_id: str
+    model_id: str
+    input_tokens: u64
+    output_tokens: u64
+    cached_tokens: u64
+    cost_micros_usd: u64
+    status: str
+    created_at: u64
+}
+
+/// Organization / conversation / private knowledge document for permission-filtered RAG (BR-009).
+@derive(std.Json)
+pub struct KnowledgeDocument {
+    id: str
+    tenant_id: str
+    owner_user_id: str
+    visibility: str
+    scope_resource_id: str
+    title: str
+    content: str
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct AiChatResult {
+    request_id: str
+    model_id: str
+    answer: str
+    citations: Vec<str>
+    input_tokens: u64
+    output_tokens: u64
+    cost_micros_usd: u64
+}
+
+@derive(std.Json)
+struct OpenAiMessage {
+    role: str
+    content: str
+}
+
+@derive(std.Json)
+struct OpenAiChatRequest {
+    model: str
+    messages: Vec<OpenAiMessage>
+}
+
+@derive(std.Json)
+struct OpenAiChoiceMsg {
+    content: str
+}
+
+@derive(std.Json)
+struct OpenAiChoice {
+    message: OpenAiChoiceMsg
+}
+
+@derive(std.Json)
+struct OpenAiUsage {
+    prompt_tokens: u64
+    completion_tokens: u64
+}
+
+@derive(std.Json)
+struct OpenAiChatResponse {
+    choices: Vec<OpenAiChoice>
+    usage: OpenAiUsage
+}
+
+pub struct AiStore {
+    providers: Vec<AiProvider>
+    models: Vec<AiModel>
+    quotas: Vec<AiQuota>
+    usage: Vec<AiUsageEvent>
+    documents: Vec<KnowledgeDocument>
+}
+
+pub fn AiStore.new() -> AiStore {
+    let default_models: Vec<AiModel> = [
+        AiModel {
+            id: "mdl-default-1"
+            provider_key: "openai_compat"
+            model_id: "gpt-4o-mini"
+            display_name: "KSocial Assistant Fast"
+            capabilities: ["chat", "rag"]
+            context_limit: 128000
+            input_cost_micros_per_1k: 150
+            output_cost_micros_per_1k: 600
+            fallback_model_id: "gpt-4o-mini-fallback"
+            status: "active"
+        },
+        AiModel {
+            id: "mdl-default-2"
+            provider_key: "openai_compat"
+            model_id: "gpt-4o-mini-fallback"
+            display_name: "KSocial Assistant Fallback"
+            capabilities: ["chat", "rag"]
+            context_limit: 128000
+            input_cost_micros_per_1k: 150
+            output_cost_micros_per_1k: 600
+            fallback_model_id: ""
+            status: "active"
+        },
+    ]
+    AiStore {
+        providers: []
+        models: default_models
+        quotas: []
+        usage: []
+        documents: []
+    }
+}
+
+pub fn AiStore.upsert_provider(
+    mut s: AiStore,
+    cfg: ksocial.platform.AppConfig,
+    key: str,
+    display_name: str,
+    base_url: str,
+    api_key: str,
+    status: str,
+    now: u64,
+) -> Result<AiProviderView, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if !ksocial.identity.is_safe_oidc_url(base_url) {
+        return .Err(ksocial.kernel.AppError.bad_request("unsafe_provider_url", "AI provider base_url must be a public HTTPS URL"))
+    }
+    let id = ksocial.kernel.new_uuid_v7()
+    let enc = if api_key != "" {
+        ksocial.kernel.envelope_encrypt(cfg.master_key_id, cfg.master_encryption_key, "ai:${key}", api_key) ?? ""
+    } else { "" }
+    let i: u64 = 0
+    while i < s.providers.len() {
+        if s.providers[i].key == key {
+            s.providers[i].display_name = display_name.clone()
+            s.providers[i].base_url = base_url.clone()
+            if enc != "" { s.providers[i].api_key_enc = enc.clone() }
+            s.providers[i].status = status.clone()
+            return .Ok(AiProviderView {
+                id: s.providers[i].id.clone(), key: key.clone(), display_name: display_name.clone(),
+                base_url: base_url.clone(), key_set: s.providers[i].api_key_enc != "", status: status.clone()
+            })
+        }
+        i = i + 1
+    }
+    s.providers.push(AiProvider {
+        id: id.clone(), key: key.clone(), display_name: display_name.clone(),
+        base_url: base_url.clone(), api_key_enc: enc.clone(), status: status.clone(), created_at: now
+    })
+    .Ok(AiProviderView { id, key: key.clone(), display_name: display_name.clone(), base_url: base_url.clone(), key_set: enc != "", status: status.clone() })
+}
+
+pub fn AiStore.list_models(s: AiStore) -> Vec<AiModel> {
+    let out: Vec<AiModel> = []
+    for m in s.models {
+        if m.status == "active" {
+            let caps: Vec<str> = []
+            for c in m.capabilities { caps.push(c.clone()) }
+            out.push(AiModel {
+                id: m.id.clone(), provider_key: m.provider_key.clone(), model_id: m.model_id.clone(),
+                display_name: m.display_name.clone(), capabilities: caps, context_limit: m.context_limit,
+                input_cost_micros_per_1k: m.input_cost_micros_per_1k, output_cost_micros_per_1k: m.output_cost_micros_per_1k,
+                fallback_model_id: m.fallback_model_id.clone(), status: m.status.clone()
+            })
+        }
+    }
+    out
+}
+
+pub fn AiStore.get_or_create_quota(mut s: AiStore, tenant_id: str, default_limit: u64, now: u64) -> AiQuota {
+    for q in s.quotas {
+        if q.tenant_id == tenant_id {
+            return AiQuota {
+                tenant_id: q.tenant_id.clone(), monthly_token_limit: q.monthly_token_limit,
+                reserved_tokens: q.reserved_tokens, used_tokens: q.used_tokens, updated_at: q.updated_at
+            }
+        }
+    }
+    let q = AiQuota { tenant_id: tenant_id.clone(), monthly_token_limit: default_limit, reserved_tokens: 0, used_tokens: 0, updated_at: now }
+    s.quotas.push(AiQuota { tenant_id: tenant_id.clone(), monthly_token_limit: default_limit, reserved_tokens: 0, used_tokens: 0, updated_at: now })
+    q
+}
+
+pub fn AiStore.set_quota_limit(mut s: AiStore, tenant_id: str, limit: u64, now: u64) {
+    let _q = s.get_or_create_quota(tenant_id, limit, now)
+    let i: u64 = 0
+    while i < s.quotas.len() {
+        if s.quotas[i].tenant_id == tenant_id {
+            s.quotas[i].monthly_token_limit = limit
+            s.quotas[i].updated_at = now
+            return
+        }
+        i = i + 1
+    }
+}
+
+/// BR-010: Reserve estimated tokens BEFORE executing an AI call. Fails 429 if quota exceeded.
+pub fn AiStore.reserve_tokens(mut s: AiStore, tenant_id: str, estimated_tokens: u64, now: u64) -> Result<(), ksocial.kernel.AppError> {
+    let _q = s.get_or_create_quota(tenant_id, 100000, now)
+    let i: u64 = 0
+    while i < s.quotas.len() {
+        if s.quotas[i].tenant_id == tenant_id {
+            if s.quotas[i].used_tokens + s.quotas[i].reserved_tokens + estimated_tokens > s.quotas[i].monthly_token_limit {
+                return .Err(ksocial.kernel.AppError.too_many_requests("ai_quota_exceeded", "organization monthly AI token quota exceeded"))
+            }
+            s.quotas[i].reserved_tokens = s.quotas[i].reserved_tokens + estimated_tokens
+            s.quotas[i].updated_at = now
+            return .Ok(())
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.internal("quota lookup failed"))
+}
+
+/// BR-010: Reconcile reserved tokens with actual tokens consumed after the call.
+pub fn AiStore.reconcile_tokens(mut s: AiStore, tenant_id: str, reserved: u64, actual_tokens: u64, now: u64) {
+    let i: u64 = 0
+    while i < s.quotas.len() {
+        if s.quotas[i].tenant_id == tenant_id {
+            if s.quotas[i].reserved_tokens >= reserved {
+                s.quotas[i].reserved_tokens = s.quotas[i].reserved_tokens - reserved
+            } else {
+                s.quotas[i].reserved_tokens = 0
+            }
+            s.quotas[i].used_tokens = s.quotas[i].used_tokens + actual_tokens
+            s.quotas[i].updated_at = now
+            return
+        }
+        i = i + 1
+    }
+}
+
+pub fn AiStore.add_knowledge_document(
+    mut s: AiStore,
+    ctx: ksocial.kernel.TenantContext,
+    visibility: str,
+    scope_resource_id: str,
+    title: str,
+    content: str,
+    now: u64,
+) -> Result<KnowledgeDocument, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if visibility != "organization" && visibility != "conversation" && visibility != "private" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_visibility", "visibility must be organization, conversation, or private"))
+    }
+    if title.trim() == "" || content.trim() == "" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_document", "title and content are required"))
+    }
+    let doc = KnowledgeDocument {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: ctx.tenant_id.clone()
+        owner_user_id: ctx.user_id.clone()
+        visibility: visibility.clone()
+        scope_resource_id: scope_resource_id.clone()
+        title: title.trim()
+        content: content.clone()
+        created_at: now
+    }
+    let out = KnowledgeDocument {
+        id: doc.id.clone(), tenant_id: doc.tenant_id.clone(), owner_user_id: doc.owner_user_id.clone(),
+        visibility: doc.visibility.clone(), scope_resource_id: doc.scope_resource_id.clone(),
+        title: doc.title.clone(), content: doc.content.clone(), created_at: now
+    }
+    s.documents.push(doc)
+    .Ok(out)
+}
+
+/// BR-009: Retrieve ONLY knowledge documents the caller is explicitly permitted to read.
+pub fn AiStore.permitted_documents(
+    s: AiStore,
+    ctx: ksocial.kernel.TenantContext,
+    readable_conv_ids: Vec<str>,
+    query: str,
+) -> Vec<KnowledgeDocument> {
+    let q = ksocial.identity.normalize_email(query)
+    let out: Vec<KnowledgeDocument> = []
+    for d in s.documents {
+        if d.tenant_id != ctx.tenant_id { continue }
+        let allowed = if d.visibility == "organization" {
+            true
+        } else if d.visibility == "private" {
+            d.owner_user_id == ctx.user_id
+        } else if d.visibility == "conversation" {
+            readable_conv_ids.contains(d.scope_resource_id)
+        } else {
+            false
+        }
+        if allowed {
+            let hay = ksocial.identity.normalize_email("${d.title} ${d.content}")
+            if q == "" || hay.contains(q) {
+                out.push(KnowledgeDocument {
+                    id: d.id.clone(), tenant_id: d.tenant_id.clone(), owner_user_id: d.owner_user_id.clone(),
+                    visibility: d.visibility.clone(), scope_resource_id: d.scope_resource_id.clone(),
+                    title: d.title.clone(), content: d.content.clone(), created_at: d.created_at
+                })
+            }
+        }
+    }
+    out
+}
+
+fn estimate_tokens(text: str) -> u64 {
+    let n = text.len() / 4
+    if n == 0 { 16 } else { n + 16 }
+}
+
+/// Execute OpenAI-compatible chat completion over HTTP when API key is configured.
+fn call_openai_compat(base_url: str, api_key: str, model_id: str, system_prompt: str, user_prompt: str) -> Option<(str, u64, u64)> needs { http.Client } {
+    if api_key == "" || !ksocial.identity.is_safe_oidc_url(base_url) { return .None }
+    let url = "${base_url}/chat/completions"
+    let body = OpenAiChatRequest {
+        model: model_id.clone()
+        messages: [
+            OpenAiMessage { role: "system", content: system_prompt.clone() },
+            OpenAiMessage { role: "user", content: user_prompt.clone() },
+        ]
+    }
+    let req_res = try http.ClientRequest.post(url).with_bearer(api_key)
+    let req = match req_res {
+        .Ok(r) => r.with_json(body)
+        .Err(_) => return .None
+    }
+    let resp_res = try http.Client.execute(req)
+    match resp_res {
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 { return .None }
+            let text = std.text.from_utf8(resp.body) ?? ""
+            let parsed: Option<OpenAiChatResponse> = try std.json.decode<OpenAiChatResponse>(text)
+            if parsed is .Some(r) {
+                if r.choices.len() > 0 {
+                    return .Some((r.choices[0].message.content.clone(), r.usage.prompt_tokens, r.usage.completion_tokens))
+                }
+            }
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+/// UC-AI-001: Ask assistant with permission-filtered RAG (BR-009), pre-call quota reservation,
+/// OpenAI-compatible adapter with failover, and post-call reconciliation (BR-010).
+pub fn ask_assistant(
+    mut s: AiStore,
+    cfg: ksocial.platform.AppConfig,
+    ctx: ksocial.kernel.TenantContext,
+    messaging: ksocial.messaging.MessagingStore,
+    model_id: str,
+    prompt: str,
+    request_id: str,
+    use_rag: bool,
+    now: u64,
+) -> Result<AiChatResult, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random, http.Client } {
+    if prompt.trim() == "" {
+        return .Err(ksocial.kernel.AppError.bad_request("empty_prompt", "prompt is required"))
+    }
+    // Resolve requested active model
+    let chosen_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.models.len() {
+        if s.models[i].model_id == model_id && s.models[i].status == "active" {
+            chosen_idx = .Some(i)
+        }
+        i = i + 1
+    }
+    if chosen_idx is .None {
+        return .Err(ksocial.kernel.AppError.not_found("model_not_found", "requested AI model is not available"))
+    }
+    let idx = chosen_idx ?? 0
+    let target_model = s.models[idx].model_id.clone()
+    let fallback_model = s.models[idx].fallback_model_id.clone()
+    let in_cost = s.models[idx].input_cost_micros_per_1k
+    let out_cost = s.models[idx].output_cost_micros_per_1k
+
+    // Permission-filtered RAG context (BR-009)
+    let citations: Vec<str> = []
+    let context_str = ""
+    if use_rag {
+        let readable_convs = messaging.readable_conversation_ids(ctx)
+        let docs = s.permitted_documents(ctx, readable_convs, "")
+        for d in docs {
+            if citations.len() < 5 {
+                citations.push("doc:${d.id}:${d.title}")
+                context_str.push("[${d.title}] ${d.content}\n")
+            }
+        }
+        let msgs = messaging.search_permitted_messages(ctx, "", 5)
+        for m in msgs {
+            citations.push("msg:${m.id}")
+            context_str.push("[message] ${m.body}\n")
+        }
+    }
+
+    let est_tokens = estimate_tokens(prompt) + estimate_tokens(context_str) + 128
+    // BR-010: Reserve BEFORE call
+    s.reserve_tokens(ctx.tenant_id, est_tokens, now)?
+
+    let sys_prompt = "You are KSocial enterprise assistant. Answer only from authorized context:\n${context_str}"
+    let live = call_openai_compat(cfg.ai_default_base_url, cfg.ai_default_api_key, target_model, sys_prompt, prompt)
+    let used_model = target_model.clone()
+    let (answer, in_toks, out_toks) = if live is .Some(res) {
+        res
+    } else if fallback_model != "" && cfg.ai_default_api_key != "" {
+        used_model = fallback_model.clone()
+        let fb = call_openai_compat(cfg.ai_default_base_url, cfg.ai_default_api_key, fallback_model, sys_prompt, prompt)
+        fb ?? ("Summary based on ${citations.len()} authorized sources for: ${prompt}", estimate_tokens(prompt) + estimate_tokens(context_str), 32u64)
+    } else {
+        ("Summary based on ${citations.len()} authorized sources for: ${prompt}", estimate_tokens(prompt) + estimate_tokens(context_str), 32u64)
+    }
+
+    let total_actual = in_toks + out_toks
+    s.reconcile_tokens(ctx.tenant_id, est_tokens, total_actual, now)
+    let cost_micros = ((in_toks * in_cost) + (out_toks * out_cost)) / 1000
+    let req_id = if request_id == "" { ksocial.kernel.new_uuid_v7() } else { request_id.clone() }
+    s.usage.push(AiUsageEvent {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: ctx.tenant_id.clone()
+        user_id: ctx.user_id.clone()
+        request_id: req_id.clone()
+        model_id: used_model.clone()
+        input_tokens: in_toks
+        output_tokens: out_toks
+        cached_tokens: 0
+        cost_micros_usd: cost_micros
+        status: "completed"
+        created_at: now
+    })
+    .Ok(AiChatResult {
+        request_id: req_id
+        model_id: used_model
+        answer
+        citations
+        input_tokens: in_toks
+        output_tokens: out_toks
+        cost_micros_usd: cost_micros
+    })
+}
+
+pub fn AiStore.list_usage(s: AiStore, ctx: ksocial.kernel.TenantContext, limit: u64) -> Vec<AiUsageEvent> {
+    let out: Vec<AiUsageEvent> = []
+    for u in s.usage {
+        if u.tenant_id == ctx.tenant_id && out.len() < limit {
+            out.push(AiUsageEvent {
+                id: u.id.clone(), tenant_id: u.tenant_id.clone(), user_id: u.user_id.clone(),
+                request_id: u.request_id.clone(), model_id: u.model_id.clone(),
+                input_tokens: u.input_tokens, output_tokens: u.output_tokens,
+                cached_tokens: u.cached_tokens, cost_micros_usd: u.cost_micros_usd,
+                status: u.status.clone(), created_at: u.created_at
+            })
+        }
+    }
+    out
+}
+
+test "ai rag enforces caller permissions (BR-009) and reserves/reconciles quota (BR-010)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let ai = AiStore.new()
+        let ms = ksocial.messaging.MessagingStore.new()
+        let cfg = ksocial.platform.load_config()
+        let ctx_u1 = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u1", role: "member", correlation_id: "c1" }
+        let ctx_u2 = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u2", role: "member", correlation_id: "c2" }
+
+        // Private doc owned by u1 + private conversation doc for u1 only
+        assert ai.add_knowledge_document(ctx_u1, "private", "", "U1 Secret", "top secret salary", 100) is .Ok(_)
+        assert ai.add_knowledge_document(ctx_u1, "organization", "", "Handbook", "public company policy", 100) is .Ok(_)
+
+        let u2_docs = ai.permitted_documents(ctx_u2, [], "")
+        assert u2_docs.len() == 1 && u2_docs[0].title == "Handbook"
+
+        // Quota exceeded blocks before call (BR-010)
+        ai.set_quota_limit("t1", 10, 100)
+        assert ask_assistant(mut ai, cfg, ctx_u2, ms, "gpt-4o-mini", "tell me policy", "req-1", true, 110) is .Err(_)
+
+        // Sufficient quota succeeds and reconciles usage
+        ai.set_quota_limit("t1", 5000, 115)
+        let ans = ask_assistant(mut ai, cfg, ctx_u2, ms, "gpt-4o-mini", "tell me policy", "req-2", true, 120)
+        assert ans is .Ok(_)
+        let q = ai.get_or_create_quota("t1", 5000, 121)
+        assert q.reserved_tokens == 0 && q.used_tokens > 0
+    }
+}

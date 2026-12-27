@@ -1,0 +1,145 @@
+namespace ksocial.notifications
+
+@derive(std.Json)
+pub struct Notification {
+    id: str
+    tenant_id: str
+    user_id: str
+    kind: str
+    title: str
+    body: str
+    resource_type: str
+    resource_id: str
+    read_at: u64
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct DeliveryAttempt {
+    id: str
+    tenant_id: str
+    notification_id: str
+    channel: str
+    status: str
+    attempt_number: u32
+    error_message: str
+    attempted_at: u64
+}
+
+pub struct NotificationStore {
+    notifications: Vec<Notification>
+    deliveries: Vec<DeliveryAttempt>
+}
+
+pub fn NotificationStore.new() -> NotificationStore {
+    NotificationStore { notifications: [], deliveries: [] }
+}
+
+fn clone_notif(n: Notification) -> Notification {
+    Notification {
+        id: n.id.clone(), tenant_id: n.tenant_id.clone(), user_id: n.user_id.clone(),
+        kind: n.kind.clone(), title: n.title.clone(), body: n.body.clone(),
+        resource_type: n.resource_type.clone(), resource_id: n.resource_id.clone(),
+        read_at: n.read_at, created_at: n.created_at
+    }
+}
+
+pub fn NotificationStore.notify(
+    mut s: NotificationStore,
+    tenant_id: str,
+    user_id: str,
+    kind: str,
+    title: str,
+    body: str,
+    resource_type: str,
+    resource_id: str,
+    now: u64,
+) -> Notification needs { std.sys.Clock, std.sys.Random } {
+    let nid = ksocial.kernel.new_uuid_v7()
+    let n = Notification {
+        id: nid.clone()
+        tenant_id: tenant_id.clone()
+        user_id: user_id.clone()
+        kind: kind.clone()
+        title: title.clone()
+        body: body.clone()
+        resource_type: resource_type.clone()
+        resource_id: resource_id.clone()
+        read_at: 0
+        created_at: now
+    }
+    let out = clone_notif(n)
+    s.notifications.push(n)
+    s.deliveries.push(DeliveryAttempt {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: tenant_id.clone()
+        notification_id: nid
+        channel: "in_app"
+        status: "sent"
+        attempt_number: 1
+        error_message: ""
+        attempted_at: now
+    })
+    out
+}
+
+pub fn NotificationStore.list_for_user(s: NotificationStore, user_id: str, unread_only: bool, limit: u64) -> Vec<Notification> {
+    let out: Vec<Notification> = []
+    let i: u64 = s.notifications.len()
+    while i > 0 && out.len() < limit {
+        i = i - 1
+        let n = s.notifications[i]
+        if n.user_id == user_id && (!unread_only || n.read_at == 0) {
+            out.push(clone_notif(n))
+        }
+    }
+    out
+}
+
+pub fn NotificationStore.unread_count(s: NotificationStore, user_id: str) -> u64 {
+    let count: u64 = 0
+    for n in s.notifications {
+        if n.user_id == user_id && n.read_at == 0 { count = count + 1 }
+    }
+    count
+}
+
+pub fn NotificationStore.mark_read(mut s: NotificationStore, user_id: str, notif_id: str, now: u64) -> Result<(), ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.notifications.len() {
+        if s.notifications[i].id == notif_id && s.notifications[i].user_id == user_id {
+            if s.notifications[i].read_at == 0 { s.notifications[i].read_at = now }
+            return .Ok(())
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("notification_not_found", "notification not found"))
+}
+
+pub fn NotificationStore.mark_all_read(mut s: NotificationStore, user_id: str, now: u64) -> u64 {
+    let updated: u64 = 0
+    let i: u64 = 0
+    while i < s.notifications.len() {
+        if s.notifications[i].user_id == user_id && s.notifications[i].read_at == 0 {
+            s.notifications[i].read_at = now
+            updated = updated + 1
+        }
+        i = i + 1
+    }
+    updated
+}
+
+test "notifications isolate by user and track unread counts" {
+    provide { std.sys.Host } {
+        let ns = NotificationStore.new()
+        let n1 = ns.notify("t1", "u1", "mention", "New mention", "Alice mentioned you", "message", "m1", 100)
+        let _n2 = ns.notify("t1", "u1", "meeting", "Standup", "Starting in 5m", "meeting", "mt1", 101)
+        assert ns.unread_count("u1") == 2
+        assert ns.unread_count("u2") == 0
+        assert ns.mark_read("u2", n1.id, 102) is .Err(_)
+        assert ns.mark_read("u1", n1.id, 102) is .Ok(_)
+        assert ns.unread_count("u1") == 1
+        assert ns.mark_all_read("u1", 103) == 1
+        assert ns.unread_count("u1") == 0
+    }
+}
