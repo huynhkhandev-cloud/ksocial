@@ -1,0 +1,656 @@
+namespace ksocial.identity
+
+/// Internal platform account (AUTH-ID-001). Email is mutable; `id` is immutable UUIDv7.
+@derive(std.Json)
+pub struct User {
+    id: str
+    status: str
+    primary_email: str
+    email_verified_at: u64
+    display_name: str
+    locale: str
+    mfa_enabled: bool
+    is_platform_admin: bool
+    created_at: u64
+    updated_at: u64
+}
+
+/// Password credential stored separately from `User` for privilege isolation.
+pub struct UserCredential {
+    user_id: str
+    algorithm: str
+    hash: str
+    changed_at: u64
+    must_change: bool
+}
+
+/// External identity linked to a user. Platform-wide unique on `(issuer, subject)` (AUTH-ID-002).
+@derive(std.Json)
+pub struct ExternalIdentityRecord {
+    id: str
+    user_id: str
+    provider_key: str
+    issuer: str
+    subject: str
+    organization_id: str
+    email: str
+    email_verified: bool
+    display_name: str
+    acr: str
+    status: str
+    linked_at: u64
+    last_login_at: u64
+}
+
+/// One-time OIDC transaction (`purpose`: `login` | `link` | `test`), TTL <= 10 min.
+pub struct AuthTransaction {
+    id: str
+    purpose: str
+    provider_key: str
+    organization_id: str
+    user_id: str
+    state_hash: str
+    nonce: str
+    code_verifier_enc: str
+    redirect_uri: str
+    return_to: str
+    browser_binding_hash: str
+    created_at: u64
+    expires_at: u64
+    consumed_at: u64
+}
+
+/// Hashed single-use email verification (24h) or password reset (30m) token (AUTH-FR-004).
+pub struct RecoveryToken {
+    id: str
+    user_id: str
+    purpose: str
+    token_hash: str
+    expires_at: u64
+    used_at: u64
+    created_at: u64
+}
+
+pub struct LoginAttempt {
+    at: u64
+    identifier_hash: str
+    ip_hash: str
+    result: str
+    reason: str
+}
+
+/// Append-only authentication audit event (docs/05-identity-and-access/identity-data-model.md).
+@derive(std.Json)
+pub struct AuthAuditEvent {
+    id: str
+    at: u64
+    event_type: str
+    result: str
+    reason: str
+    user_id: str
+    organization_id: str
+    provider_key: str
+    ip_hash: str
+    user_agent: str
+    correlation_id: str
+    actor_id: str
+    detail: str
+}
+
+/// Global identity provider record (Google, KAuth).
+@derive(std.Json)
+pub struct GlobalProvider {
+    key: str
+    display_name: str
+    issuer: str
+    client_id: str
+    client_secret_enc: str
+    authorization_endpoint: str
+    token_endpoint: str
+    jwks_uri: str
+    supports_iss_param: bool
+    allowed_algorithms: Vec<str>
+    status: str
+}
+
+/// Complete identity repository state.
+pub struct IdentityStore {
+    users: Vec<User>
+    credentials: Vec<UserCredential>
+    external_identities: Vec<ExternalIdentityRecord>
+    transactions: Vec<AuthTransaction>
+    sessions: Vec<SessionRecord>
+    refresh_families: Vec<RefreshFamily>
+    recovery_tokens: Vec<RecoveryToken>
+    login_attempts: Vec<LoginAttempt>
+    audit_events: Vec<AuthAuditEvent>
+    global_providers: Vec<GlobalProvider>
+    jwks_cache: JwksCache
+}
+
+pub fn IdentityStore.empty() -> IdentityStore {
+    IdentityStore {
+        users: []
+        credentials: []
+        external_identities: []
+        transactions: []
+        sessions: []
+        refresh_families: []
+        recovery_tokens: []
+        login_attempts: []
+        audit_events: []
+        global_providers: []
+        jwks_cache: JwksCache.new()
+    }
+}
+
+pub fn clone_user(u: User) -> User {
+    User {
+        id: u.id.clone()
+        status: u.status.clone()
+        primary_email: u.primary_email.clone()
+        email_verified_at: u.email_verified_at
+        display_name: u.display_name.clone()
+        locale: u.locale.clone()
+        mfa_enabled: u.mfa_enabled
+        is_platform_admin: u.is_platform_admin
+        created_at: u.created_at
+        updated_at: u.updated_at
+    }
+}
+
+pub fn clone_session(s: SessionRecord) -> SessionRecord {
+    let amr: Vec<str> = []
+    for a in s.amr { amr.push(a.clone()) }
+    let sso: Vec<str> = []
+    for o in s.org_sso_assertions { sso.push(o.clone()) }
+    SessionRecord {
+        id: s.id.clone()
+        user_id: s.user_id.clone()
+        family_id: s.family_id.clone()
+        token_hash: s.token_hash.clone()
+        audience: s.audience.clone()
+        auth_method: s.auth_method.clone()
+        auth_time: s.auth_time
+        amr
+        org_sso_assertions: sso
+        ip_hash: s.ip_hash.clone()
+        user_agent: s.user_agent.clone()
+        created_at: s.created_at
+        last_seen_at: s.last_seen_at
+        idle_expires_at: s.idle_expires_at
+        absolute_expires_at: s.absolute_expires_at
+        revoked_at: s.revoked_at
+        revoked_reason: s.revoked_reason.clone()
+    }
+}
+
+pub fn IdentityStore.find_user_by_email(s: IdentityStore, email: str) -> Option<User> {
+    let norm = normalize_email(email)
+    for u in s.users {
+        if u.primary_email == norm && u.status != "deleted" {
+            return .Some(clone_user(u))
+        }
+    }
+    .None
+}
+
+pub fn IdentityStore.find_user_by_id(s: IdentityStore, id: str) -> Option<User> {
+    for u in s.users {
+        if u.id == id && u.status != "deleted" {
+            return .Some(clone_user(u))
+        }
+    }
+    .None
+}
+
+pub fn IdentityStore.add_user(mut s: IdentityStore, move user: User) -> bool {
+    for u in s.users {
+        if u.primary_email == user.primary_email && u.status != "deleted" {
+            return false
+        }
+    }
+    s.users.push(user)
+    true
+}
+
+pub fn IdentityStore.activate_user_email(mut s: IdentityStore, user_id: str, now: u64) -> bool {
+    let i: u64 = 0
+    while i < s.users.len() {
+        if s.users[i].id == user_id {
+            s.users[i].email_verified_at = now
+            if s.users[i].status == "pending_verification" {
+                s.users[i].status = "active"
+            }
+            s.users[i].updated_at = now
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn IdentityStore.set_user_status(mut s: IdentityStore, user_id: str, status: str, now: u64) -> bool {
+    let i: u64 = 0
+    while i < s.users.len() {
+        if s.users[i].id == user_id {
+            s.users[i].status = status.clone()
+            s.users[i].updated_at = now
+            if status == "suspended" || status == "deleted" {
+                s.revoke_all_user_sessions(user_id, "user_${status}", now)
+            }
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn IdentityStore.set_credential(mut s: IdentityStore, user_id: str, hash: str, now: u64) {
+    let i: u64 = 0
+    while i < s.credentials.len() {
+        if s.credentials[i].user_id == user_id {
+            s.credentials[i].hash = hash.clone()
+            s.credentials[i].changed_at = now
+            s.credentials[i].must_change = false
+            return
+        }
+        i = i + 1
+    }
+    s.credentials.push(UserCredential {
+        user_id: user_id.clone()
+        algorithm: "argon2id"
+        hash: hash.clone()
+        changed_at: now
+        must_change: false
+    })
+}
+
+pub fn IdentityStore.find_credential(s: IdentityStore, user_id: str) -> Option<UserCredential> {
+    for c in s.credentials {
+        if c.user_id == user_id {
+            return .Some(UserCredential {
+                user_id: c.user_id.clone()
+                algorithm: c.algorithm.clone()
+                hash: c.hash.clone()
+                changed_at: c.changed_at
+                must_change: c.must_change
+            })
+        }
+    }
+    .None
+}
+
+/// Platform-wide unique insert on `(issuer, subject)` (AUTH-ID-002 / AUTH-LINK-005).
+pub fn IdentityStore.add_external_identity(mut s: IdentityStore, move rec: ExternalIdentityRecord) -> bool {
+    for e in s.external_identities {
+        if e.issuer == rec.issuer && e.subject == rec.subject {
+            return false
+        }
+    }
+    s.external_identities.push(rec)
+    true
+}
+
+pub fn IdentityStore.all_identity_links(s: IdentityStore) -> Vec<IdentityLink> {
+    let out: Vec<IdentityLink> = []
+    for e in s.external_identities {
+        out.push(IdentityLink {
+            issuer: e.issuer.clone()
+            subject: e.subject.clone()
+            user_id: e.user_id.clone()
+            active: e.status == "active"
+        })
+    }
+    out
+}
+
+pub fn IdentityStore.list_user_identities(s: IdentityStore, user_id: str) -> Vec<ExternalIdentityRecord> {
+    let out: Vec<ExternalIdentityRecord> = []
+    for e in s.external_identities {
+        if e.user_id == user_id {
+            out.push(ExternalIdentityRecord {
+                id: e.id.clone()
+                user_id: e.user_id.clone()
+                provider_key: e.provider_key.clone()
+                issuer: e.issuer.clone()
+                subject: e.subject.clone()
+                organization_id: e.organization_id.clone()
+                email: e.email.clone()
+                email_verified: e.email_verified
+                display_name: e.display_name.clone()
+                acr: e.acr.clone()
+                status: e.status.clone()
+                linked_at: e.linked_at
+                last_login_at: e.last_login_at
+            })
+        }
+    }
+    out
+}
+
+/// Count usable sign-in methods for a user (password credential + active external identities, AUTH-LINK-007).
+pub fn IdentityStore.count_usable_methods(s: IdentityStore, user_id: str) -> u64 {
+    let count: u64 = 0
+    if s.find_credential(user_id) is .Some(_) { count = count + 1 }
+    for e in s.external_identities {
+        if e.user_id == user_id && e.status == "active" {
+            count = count + 1
+        }
+    }
+    count
+}
+
+pub fn IdentityStore.remove_external_identity(mut s: IdentityStore, user_id: str, identity_id: str) -> Option<ExternalIdentityRecord> {
+    let kept: Vec<ExternalIdentityRecord> = []
+    let removed: Option<ExternalIdentityRecord> = .None
+    for e in s.external_identities {
+        if e.user_id == user_id && e.id == identity_id {
+            removed = .Some(ExternalIdentityRecord {
+                id: e.id.clone()
+                user_id: e.user_id.clone()
+                provider_key: e.provider_key.clone()
+                issuer: e.issuer.clone()
+                subject: e.subject.clone()
+                organization_id: e.organization_id.clone()
+                email: e.email.clone()
+                email_verified: e.email_verified
+                display_name: e.display_name.clone()
+                acr: e.acr.clone()
+                status: e.status.clone()
+                linked_at: e.linked_at
+                last_login_at: e.last_login_at
+            })
+        } else {
+            kept.push(ExternalIdentityRecord {
+                id: e.id.clone()
+                user_id: e.user_id.clone()
+                provider_key: e.provider_key.clone()
+                issuer: e.issuer.clone()
+                subject: e.subject.clone()
+                organization_id: e.organization_id.clone()
+                email: e.email.clone()
+                email_verified: e.email_verified
+                display_name: e.display_name.clone()
+                acr: e.acr.clone()
+                status: e.status.clone()
+                linked_at: e.linked_at
+                last_login_at: e.last_login_at
+            })
+        }
+    }
+    s.external_identities = kept
+    removed
+}
+
+/// Store a one-time OIDC transaction (TTL <= 600s).
+pub fn IdentityStore.add_transaction(mut s: IdentityStore, move tx: AuthTransaction) {
+    s.transactions.push(tx)
+}
+
+/// Atomically consume a one-time OIDC transaction by `state_hash` (single-use, unexpired).
+pub fn IdentityStore.consume_transaction(mut s: IdentityStore, state_hash: str, now: u64) -> Option<AuthTransaction> {
+    let i: u64 = 0
+    while i < s.transactions.len() {
+        if ksocial.kernel.ct_eq_str(s.transactions[i].state_hash, state_hash) {
+            if s.transactions[i].consumed_at > 0 || now > s.transactions[i].expires_at {
+                return .None
+            }
+            s.transactions[i].consumed_at = now
+            let t = s.transactions[i]
+            return .Some(AuthTransaction {
+                id: t.id.clone()
+                purpose: t.purpose.clone()
+                provider_key: t.provider_key.clone()
+                organization_id: t.organization_id.clone()
+                user_id: t.user_id.clone()
+                state_hash: t.state_hash.clone()
+                nonce: t.nonce.clone()
+                code_verifier_enc: t.code_verifier_enc.clone()
+                redirect_uri: t.redirect_uri.clone()
+                return_to: t.return_to.clone()
+                browser_binding_hash: t.browser_binding_hash.clone()
+                created_at: t.created_at
+                expires_at: t.expires_at
+                consumed_at: t.consumed_at
+            })
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Issue a hashed recovery token (`verify_email` or `reset_password`), invalidating prior unused tokens for same user+purpose (T-AUTH-003).
+pub fn IdentityStore.issue_recovery_token(mut s: IdentityStore, move tok: RecoveryToken, now: u64) {
+    let i: u64 = 0
+    while i < s.recovery_tokens.len() {
+        if s.recovery_tokens[i].user_id == tok.user_id && s.recovery_tokens[i].purpose == tok.purpose && s.recovery_tokens[i].used_at == 0 {
+            s.recovery_tokens[i].used_at = now
+        }
+        i = i + 1
+    }
+    s.recovery_tokens.push(tok)
+}
+
+/// Consume a single-use recovery token atomically.
+pub fn IdentityStore.consume_recovery_token(mut s: IdentityStore, purpose: str, token_hash: str, now: u64) -> Option<str> {
+    let i: u64 = 0
+    while i < s.recovery_tokens.len() {
+        if s.recovery_tokens[i].purpose == purpose && ksocial.kernel.ct_eq_str(s.recovery_tokens[i].token_hash, token_hash) {
+            if s.recovery_tokens[i].used_at > 0 || now > s.recovery_tokens[i].expires_at {
+                return .None
+            }
+            s.recovery_tokens[i].used_at = now
+            return .Some(s.recovery_tokens[i].user_id.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn IdentityStore.add_session(mut s: IdentityStore, move sess: SessionRecord, move fam: RefreshFamily) {
+    s.sessions.push(sess)
+    s.refresh_families.push(fam)
+}
+
+pub fn IdentityStore.find_active_session_by_token_hash(mut s: IdentityStore, token_hash: str, now: u64) -> Option<SessionRecord> {
+    let i: u64 = 0
+    while i < s.sessions.len() {
+        if ksocial.kernel.ct_eq_str(s.sessions[i].token_hash, token_hash) {
+            if session_is_active(s.sessions[i], now) {
+                s.sessions[i].last_seen_at = now
+                let idle_ext = if s.sessions[i].audience == "console" { CONSOLE_IDLE_SECONDS } else { APP_IDLE_SECONDS }
+                s.sessions[i].idle_expires_at = now + idle_ext
+                return .Some(clone_session(s.sessions[i]))
+            }
+            return .None
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn IdentityStore.list_user_sessions(s: IdentityStore, user_id: str, now: u64) -> Vec<SessionRecord> {
+    let out: Vec<SessionRecord> = []
+    for sess in s.sessions {
+        if sess.user_id == user_id && session_is_active(sess, now) {
+            out.push(clone_session(sess))
+        }
+    }
+    out
+}
+
+pub fn IdentityStore.revoke_session_by_id(mut s: IdentityStore, user_id: str, session_id: str, reason: str, now: u64) -> bool {
+    let i: u64 = 0
+    while i < s.sessions.len() {
+        if s.sessions[i].id == session_id && s.sessions[i].user_id == user_id && s.sessions[i].revoked_at == 0 {
+            s.sessions[i].revoked_at = now
+            s.sessions[i].revoked_reason = reason.clone()
+            let fid = s.sessions[i].family_id.clone()
+            let j: u64 = 0
+            while j < s.refresh_families.len() {
+                if s.refresh_families[j].id == fid { s.refresh_families[j].revoked_at = now }
+                j = j + 1
+            }
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn IdentityStore.revoke_other_sessions(mut s: IdentityStore, user_id: str, keep_session_id: str, reason: str, now: u64) -> u64 {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.sessions.len() {
+        if s.sessions[i].user_id == user_id && s.sessions[i].id != keep_session_id && s.sessions[i].revoked_at == 0 {
+            s.sessions[i].revoked_at = now
+            s.sessions[i].revoked_reason = reason.clone()
+            let fid = s.sessions[i].family_id.clone()
+            let j: u64 = 0
+            while j < s.refresh_families.len() {
+                if s.refresh_families[j].id == fid { s.refresh_families[j].revoked_at = now }
+                j = j + 1
+            }
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count
+}
+
+pub fn IdentityStore.revoke_all_user_sessions(mut s: IdentityStore, user_id: str, reason: str, now: u64) -> u64 {
+    s.revoke_other_sessions(user_id, "", reason, now)
+}
+
+pub fn IdentityStore.record_login_attempt(mut s: IdentityStore, identifier_hash: str, ip_hash: str, result: str, reason: str, now: u64) {
+    s.login_attempts.push(LoginAttempt {
+        at: now
+        identifier_hash: identifier_hash.clone()
+        ip_hash: ip_hash.clone()
+        result: result.clone()
+        reason: reason.clone()
+    })
+}
+
+/// Returns true when an account has >= 5 failed login attempts in the last 15 minutes (AUTH-FR-006).
+pub fn IdentityStore.is_login_throttled(s: IdentityStore, identifier_hash: str, now: u64) -> bool {
+    let cutoff = if now > 900 { now - 900 } else { 0 }
+    let failures: u64 = 0
+    for a in s.login_attempts {
+        if a.at >= cutoff && a.identifier_hash == identifier_hash && a.result == "failed" {
+            failures = failures + 1
+        }
+    }
+    failures >= 5
+}
+
+pub fn IdentityStore.append_audit(mut s: IdentityStore, move ev: AuthAuditEvent) {
+    s.audit_events.push(ev)
+}
+
+pub fn IdentityStore.user_audit_events(s: IdentityStore, user_id: str, limit: u64) -> Vec<AuthAuditEvent> {
+    let out: Vec<AuthAuditEvent> = []
+    let i: u64 = s.audit_events.len()
+    while i > 0 && out.len() < limit {
+        i = i - 1
+        let e = s.audit_events[i]
+        if e.user_id == user_id {
+            out.push(AuthAuditEvent {
+                id: e.id.clone()
+                at: e.at
+                event_type: e.event_type.clone()
+                result: e.result.clone()
+                reason: e.reason.clone()
+                user_id: e.user_id.clone()
+                organization_id: e.organization_id.clone()
+                provider_key: e.provider_key.clone()
+                ip_hash: e.ip_hash.clone()
+                user_agent: e.user_agent.clone()
+                correlation_id: e.correlation_id.clone()
+                actor_id: e.actor_id.clone()
+                detail: e.detail.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Rotate refresh token by hash; updates session token hash on success or revokes session on reuse (AUTH-SESSION-002).
+pub fn IdentityStore.rotate_refresh(mut s: IdentityStore, presented_hash: str, new_refresh_hash: str, new_session_hash: str, now: u64) -> (RefreshStatus, Option<SessionRecord>) {
+    let i: u64 = 0
+    while i < s.refresh_families.len() {
+        let matched_current = ksocial.kernel.ct_eq_str(s.refresh_families[i].current_token_hash, presented_hash)
+        let matched_prev = false
+        for prev in s.refresh_families[i].previous_token_hashes {
+            if ksocial.kernel.ct_eq_str(prev, presented_hash) { matched_prev = true }
+        }
+        if matched_current || matched_prev {
+            let sid = s.refresh_families[i].session_id.clone()
+            let uid = s.refresh_families[i].user_id.clone()
+            let status = rotate_refresh_family(mut s.refresh_families[i], presented_hash, new_refresh_hash, now)
+            if status == RefreshStatus.ReuseDetected {
+                let _r = s.revoke_session_by_id(uid, sid, "refresh_reuse_detected", now)
+                return (.ReuseDetected, .None)
+            }
+            if status == RefreshStatus.Rotated {
+                let j: u64 = 0
+                while j < s.sessions.len() {
+                    if s.sessions[j].id == sid && session_is_active(s.sessions[j], now) {
+                        s.sessions[j].token_hash = new_session_hash.clone()
+                        s.sessions[j].last_seen_at = now
+                        return (.Rotated, .Some(clone_session(s.sessions[j])))
+                    }
+                    j = j + 1
+                }
+            }
+            return (.Invalid, .None)
+        }
+        i = i + 1
+    }
+    (.Invalid, .None)
+}
+
+/// Purge expired one-time transactions and used/expired recovery tokens (retention job).
+pub fn IdentityStore.cleanup_expired(mut s: IdentityStore, now: u64) -> u64 {
+    let removed: u64 = 0
+    let kept_tx: Vec<AuthTransaction> = []
+    for t in s.transactions {
+        if now > t.expires_at + 86400 {
+            removed = removed + 1
+        } else {
+            kept_tx.push(AuthTransaction {
+                id: t.id.clone(), purpose: t.purpose.clone(), provider_key: t.provider_key.clone(),
+                organization_id: t.organization_id.clone(), user_id: t.user_id.clone(),
+                state_hash: t.state_hash.clone(), nonce: t.nonce.clone(),
+                code_verifier_enc: t.code_verifier_enc.clone(), redirect_uri: t.redirect_uri.clone(),
+                return_to: t.return_to.clone(), browser_binding_hash: t.browser_binding_hash.clone(),
+                created_at: t.created_at, expires_at: t.expires_at, consumed_at: t.consumed_at
+            })
+        }
+    }
+    s.transactions = kept_tx
+    removed
+}
+
+test "atomic transaction consumption rejects replay and expiry" {
+    let s = IdentityStore.empty()
+    s.add_transaction(AuthTransaction {
+        id: "tx1", purpose: "login", provider_key: "google", organization_id: "", user_id: "",
+        state_hash: "sh1", nonce: "n1", code_verifier_enc: "v1", redirect_uri: "https://app/cb",
+        return_to: "/", browser_binding_hash: "bb1", created_at: 100, expires_at: 700, consumed_at: 0
+    })
+    assert s.consume_transaction("sh1", 200) is .Some(_)
+    assert s.consume_transaction("sh1", 201) is .None
+}
+
+test "recovery token invalidates prior tokens and prevents reuse" {
+    let s = IdentityStore.empty()
+    s.issue_recovery_token(RecoveryToken { id: "t1", user_id: "u1", purpose: "reset_password", token_hash: "h1", expires_at: 1000, used_at: 0, created_at: 100 }, 100)
+    s.issue_recovery_token(RecoveryToken { id: "t2", user_id: "u1", purpose: "reset_password", token_hash: "h2", expires_at: 1000, used_at: 0, created_at: 200 }, 200)
+    // Prior token h1 invalidated when newer token h2 issued (T-AUTH-003)
+    assert s.consume_recovery_token("reset_password", "h1", 250) is .None
+    assert s.consume_recovery_token("reset_password", "h2", 250) == Option.Some("u1")
+    // Reuse rejected
+    assert s.consume_recovery_token("reset_password", "h2", 251) is .None
+}

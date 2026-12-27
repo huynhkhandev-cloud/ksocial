@@ -1,0 +1,209 @@
+namespace ksocial.identity
+
+pub const APP_IDLE_SECONDS: u64 = 2592000       // 30 days
+pub const APP_ABSOLUTE_SECONDS: u64 = 7776000   // 90 days
+pub const CONSOLE_IDLE_SECONDS: u64 = 1800      // 30 minutes
+pub const CONSOLE_ABSOLUTE_SECONDS: u64 = 28800 // 8 hours
+pub const ACCESS_TOKEN_SECONDS: u64 = 900       // 15 minutes
+pub const STEP_UP_MAX_AGE_SECONDS: u64 = 600    // 10 minutes (AUTH-LINK-002)
+
+/// Platform session (docs/05-identity-and-access/session-management.md, ADR-012).
+@derive(std.Json)
+pub struct SessionRecord {
+    id: str
+    user_id: str
+    family_id: str
+    token_hash: str
+    audience: str
+    auth_method: str
+    auth_time: u64
+    amr: Vec<str>
+    org_sso_assertions: Vec<str>
+    ip_hash: str
+    user_agent: str
+    created_at: u64
+    last_seen_at: u64
+    idle_expires_at: u64
+    absolute_expires_at: u64
+    revoked_at: u64
+    revoked_reason: str
+}
+
+/// Refresh token rotation family with reuse detection (AUTH-SESSION-002).
+pub struct RefreshFamily {
+    id: str
+    session_id: str
+    user_id: str
+    current_token_hash: str
+    previous_token_hashes: Vec<str>
+    rotated_at: u64
+    revoked_at: u64
+}
+
+/// Short-lived signed access token claims (no roles/permissions embedded as authority).
+@derive(std.Json)
+pub struct AccessTokenPayload {
+    sub: str
+    sid: str
+    aud: str
+    auth_time: u64
+    amr: Vec<str>
+    iat: u64
+    exp: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum RefreshStatus {
+    Rotated
+    ReuseDetected
+    Invalid
+}
+
+pub fn session_is_active(s: SessionRecord, now: u64) -> bool {
+    if s.revoked_at > 0 { return false }
+    if now >= s.absolute_expires_at { return false }
+    if now >= s.idle_expires_at { return false }
+    true
+}
+
+/// Step-up authentication check (AUTH-LINK-002): `auth_time` must be within last 10 minutes.
+pub fn session_has_recent_auth(s: SessionRecord, now: u64) -> bool {
+    if !session_is_active(s, now) { return false }
+    if now < s.auth_time { return true }
+    (now - s.auth_time) <= STEP_UP_MAX_AGE_SECONDS
+}
+
+/// Check if session satisfies MFA requirement (needed for `/console`, AUTH-SESSION-007).
+pub fn session_has_mfa(s: SessionRecord) -> bool {
+    for a in s.amr {
+        if a == "mfa" || a == "totp" || a == "webauthn" { return true }
+    }
+    false
+}
+
+/// Compute session idle and absolute expiries by audience (`app` vs `console`).
+pub fn session_lifetimes(audience: str, now: u64) -> (u64, u64) {
+    if audience == "console" {
+        return (now + CONSOLE_IDLE_SECONDS, now + CONSOLE_ABSOLUTE_SECONDS)
+    }
+    (now + APP_IDLE_SECONDS, now + APP_ABSOLUTE_SECONDS)
+}
+
+/// Issue a short-lived signed access token JWT using HS256 and server signing key.
+pub fn issue_access_token(s: SessionRecord, signing_key: str, now: u64) -> Option<str> {
+    let key_res = try jwt.SigningKey.hs256(std.bytes.of_str(signing_key))
+    let key = match key_res {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    let amr_copy: Vec<str> = []
+    for a in s.amr { amr_copy.push(a.clone()) }
+    let payload = AccessTokenPayload {
+        sub: s.user_id.clone()
+        sid: s.id.clone()
+        aud: s.audience.clone()
+        auth_time: s.auth_time
+        amr: amr_copy
+        iat: now
+        exp: now + ACCESS_TOKEN_SECONDS
+    }
+    let header = jwt.Header.with_typ(.HS256, "JWT")
+    try jwt.sign_typed(header, payload, key)
+}
+
+/// Verify a signed access token JWT and validate audience and expiry.
+pub fn verify_access_token(token: str, signing_key: str, expected_audience: str, now: u64) -> Option<AccessTokenPayload> {
+    let key_res = try jwt.VerifyingKey.hs256(std.bytes.of_str(signing_key))
+    let key = match key_res {
+        .Ok(k) => k
+        .Err(_) => return .None
+    }
+    let val = jwt.Validation.with_algorithms(jwt.AlgorithmSet.only(.HS256), now.to_i64())
+    let verified = try jwt.verify_typed<AccessTokenPayload>(token, key, val)
+    match verified {
+        .Ok(tok) => {
+            if tok.payload.aud != expected_audience { return .None }
+            if tok.payload.exp <= now { return .None }
+            .Some(tok.payload)
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Rotate a refresh family token. Detects reuse of any previously rotated token (AUTH-SESSION-002 / T-SES-001).
+pub fn rotate_refresh_family(mut fam: RefreshFamily, presented_hash: str, new_hash: str, now: u64) -> RefreshStatus {
+    if fam.revoked_at > 0 {
+        return .Invalid
+    }
+    if ksocial.kernel.ct_eq_str(fam.current_token_hash, presented_hash) {
+        let old = fam.current_token_hash.clone()
+        fam.previous_token_hashes.push(old)
+        // Bound history to last 10 hashes
+        if fam.previous_token_hashes.len() > 10 {
+            let trimmed: Vec<str> = []
+            let i: u64 = fam.previous_token_hashes.len() - 10
+            while i < fam.previous_token_hashes.len() {
+                trimmed.push(fam.previous_token_hashes[i].clone())
+                i = i + 1
+            }
+            fam.previous_token_hashes = trimmed
+        }
+        fam.current_token_hash = new_hash.clone()
+        fam.rotated_at = now
+        return .Rotated
+    }
+    for prev in fam.previous_token_hashes {
+        if ksocial.kernel.ct_eq_str(prev, presented_hash) {
+            fam.revoked_at = now
+            return .ReuseDetected
+        }
+    }
+    .Invalid
+}
+
+test "refresh rotation detects reuse and revokes entire family" {
+    let fam = RefreshFamily {
+        id: "f1"
+        session_id: "s1"
+        user_id: "u1"
+        current_token_hash: "h1"
+        previous_token_hashes: []
+        rotated_at: 100
+        revoked_at: 0
+    }
+    assert rotate_refresh_family(mut fam, "h1", "h2", 200) == RefreshStatus.Rotated
+    assert fam.current_token_hash == "h2"
+    // Presenting h1 again triggers reuse detection and revokes family!
+    assert rotate_refresh_family(mut fam, "h1", "h3", 210) == RefreshStatus.ReuseDetected
+    assert fam.revoked_at == 210
+    // Subsequent valid h2 is now rejected because family is revoked
+    assert rotate_refresh_family(mut fam, "h2", "h4", 220) == RefreshStatus.Invalid
+}
+
+test "access token signs and verifies with audience check" {
+    let s = SessionRecord {
+        id: "s1"
+        user_id: "u1"
+        family_id: "f1"
+        token_hash: "th"
+        audience: "app"
+        auth_method: "password"
+        auth_time: 1000
+        amr: ["pwd"]
+        org_sso_assertions: []
+        ip_hash: "ip"
+        user_agent: "ua"
+        created_at: 1000
+        last_seen_at: 1000
+        idle_expires_at: 5000
+        absolute_expires_at: 9000
+        revoked_at: 0
+        revoked_reason: ""
+    }
+    let key = "0123456789abcdef0123456789abcdef"
+    let tok = issue_access_token(s, key, 1000) ?? ""
+    assert tok != ""
+    assert verify_access_token(tok, key, "app", 1100) is .Some(_)
+    assert verify_access_token(tok, key, "console", 1100) is .None
+    assert verify_access_token(tok, key, "app", 2000) is .None
+}

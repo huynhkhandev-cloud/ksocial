@@ -1,0 +1,763 @@
+namespace ksocial.identity
+
+/// Outcome of a login / OIDC session creation.
+pub struct IssuedSession {
+    session: SessionRecord
+    session_token: str
+    refresh_token: str
+    access_token: str
+}
+
+/// Outcome of OIDC start.
+pub struct StartedOidc {
+    authorization_url: str
+    browser_binding_token: str
+    state: str
+    nonce: str
+}
+
+/// Result of registering a user (never exposed directly to unauthenticated caller — caller always gets 202).
+pub struct RegisterOutcome {
+    created_user_id: Option<str>
+    verification_token: Option<str>
+}
+
+pub fn make_audit(
+    event_type: str,
+    result: str,
+    reason: str,
+    user_id: str,
+    org_id: str,
+    provider_key: str,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+    actor_id: str,
+    detail: str,
+    now: u64,
+) -> AuthAuditEvent needs { std.sys.Clock, std.sys.Random } {
+    AuthAuditEvent {
+        id: ksocial.kernel.new_uuid_v7()
+        at: now
+        event_type: event_type.clone()
+        result: result.clone()
+        reason: reason.clone()
+        user_id: user_id.clone()
+        organization_id: org_id.clone()
+        provider_key: provider_key.clone()
+        ip_hash: ip_hash.clone()
+        user_agent: ua.clone()
+        correlation_id: correlation_id.clone()
+        actor_id: actor_id.clone()
+        detail: ksocial.platform.redact_sensitive(detail)
+    }
+}
+
+/// Issue a new platform session + refresh family + short-lived access token (AUTH-SESSION-001/005).
+pub fn create_session(
+    mut store: IdentityStore,
+    cfg: ksocial.platform.AppConfig,
+    user_id: str,
+    audience: str,
+    auth_method: str,
+    move amr: Vec<str>,
+    move org_sso_assertions: Vec<str>,
+    ip_hash: str,
+    user_agent: str,
+    now: u64,
+) -> Option<IssuedSession> needs { std.sys.Clock, std.sys.Random } {
+    let sess_tok = ksocial.kernel.random_urlsafe(32)
+    let ref_tok = ksocial.kernel.random_urlsafe(32)
+    if sess_tok == "" || ref_tok == "" { return .None }
+    let sid = ksocial.kernel.new_uuid_v7()
+    let fid = ksocial.kernel.new_uuid_v7()
+    let (idle_exp, abs_exp) = session_lifetimes(audience, now)
+    let sess = SessionRecord {
+        id: sid.clone()
+        user_id: user_id.clone()
+        family_id: fid.clone()
+        token_hash: ksocial.kernel.sha256_hex(sess_tok)
+        audience: audience.clone()
+        auth_method: auth_method.clone()
+        auth_time: now
+        amr
+        org_sso_assertions
+        ip_hash: ip_hash.clone()
+        user_agent: user_agent.clone()
+        created_at: now
+        last_seen_at: now
+        idle_expires_at: idle_exp
+        absolute_expires_at: abs_exp
+        revoked_at: 0
+        revoked_reason: ""
+    }
+    let fam = RefreshFamily {
+        id: fid
+        session_id: sid
+        user_id: user_id.clone()
+        current_token_hash: ksocial.kernel.sha256_hex(ref_tok)
+        previous_token_hashes: []
+        rotated_at: now
+        revoked_at: 0
+    }
+    let access_tok = issue_access_token(sess, cfg.session_signing_key, now) ?? ""
+    let sess_copy = clone_session(sess)
+    store.add_session(move sess, move fam)
+    .Some(IssuedSession {
+        session: sess_copy
+        session_token: sess_tok
+        refresh_token: ref_tok
+        access_token: access_tok
+    })
+}
+
+/// Queue a transactional email via the outbox (Cloudflare Email Sending, docs/11-integrations).
+pub fn enqueue_email(
+    mut outbox: ksocial.platform.OutboxStore,
+    aggregate_id: str,
+    mail: ksocial.mail.OutgoingEmail,
+    now: u64,
+) needs { std.sys.Clock, std.sys.Random } {
+    let eid = ksocial.kernel.new_uuid_v7()
+    outbox.enqueue(eid, "mail.transactional_queued.v1", aggregate_id, "", std.json.encode(mail), now)
+}
+
+/// UC-AUTH-001: Register with email + password (AUTH-FR-001..005).
+/// Always produces a neutral caller outcome; queues verification email when created.
+pub fn register_with_password(
+    mut store: IdentityStore,
+    mut outbox: ksocial.platform.OutboxStore,
+    cfg: ksocial.platform.AppConfig,
+    raw_email: str,
+    password: str,
+    display_name: str,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Result<RegisterOutcome, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if !cfg.registration_open {
+        return .Err(ksocial.kernel.AppError.forbidden("registration_closed", "registration is closed"))
+    }
+    let email = normalize_email(raw_email)
+    if !email_is_plausible(email) {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_email", "email is not valid"))
+    }
+    let issues = check_password(password, email)
+    if issues.len() > 0 {
+        return .Err(ksocial.kernel.AppError.bad_request("weak_password", "password does not meet the policy"))
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let hashed: Option<str> = try hash_password(password, default_cost())
+    if hashed is .None {
+        return .Err(ksocial.kernel.AppError.internal("could not process password"))
+    }
+    let uid = ksocial.kernel.new_uuid_v7()
+    let initial_status = if cfg.require_email_verification { "pending_verification" } else { "active" }
+    let verified_at: u64 = if cfg.require_email_verification { 0 } else { now }
+    let name = if display_name.trim() == "" { email.clone() } else { display_name.trim() }
+    let user = User {
+        id: uid.clone()
+        status: initial_status
+        primary_email: email.clone()
+        email_verified_at: verified_at
+        display_name: name
+        locale: "vi"
+        mfa_enabled: false
+        is_platform_admin: false
+        created_at: now
+        updated_at: now
+    }
+    let created = store.add_user(move user)
+    if !created {
+        // Existing email: neutral outcome, audit event, no enumeration (UC-AUTH-001)
+        store.append_audit(make_audit("auth.register", "duplicate", "email_exists", "", "", "password", ip_hash, ua, correlation_id, "", "", now))
+        return .Ok(RegisterOutcome { created_user_id: .None, verification_token: .None })
+    }
+    store.set_credential(uid, hashed ?? "", now)
+    let raw_tok = ksocial.kernel.random_urlsafe(32)
+    store.issue_recovery_token(RecoveryToken {
+        id: ksocial.kernel.new_uuid_v7()
+        user_id: uid.clone()
+        purpose: "verify_email"
+        token_hash: ksocial.kernel.sha256_hex(raw_tok)
+        expires_at: now + 86400
+        used_at: 0
+        created_at: now
+    }, now)
+    let verify_link = "${cfg.app_public_url}/verify-email?token=${raw_tok}"
+    enqueue_email(mut outbox, uid, ksocial.mail.verification_email(email, cfg.mail_from, verify_link), now)
+    store.append_audit(make_audit("auth.register", "succeeded", "", uid, "", "password", ip_hash, ua, correlation_id, uid, "", now))
+    .Ok(RegisterOutcome { created_user_id: .Some(uid), verification_token: .Some(raw_tok) })
+}
+
+/// Verify an email verification token (POST /v1/auth/email/verify).
+pub fn verify_email_token(
+    mut store: IdentityStore,
+    raw_token: str,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Result<str, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if raw_token.len() < 32 || raw_token.len() > 128 {
+        return .Err(ksocial.kernel.AppError.bad_request("token_invalid", "verification token is invalid or expired"))
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let th = ksocial.kernel.sha256_hex(raw_token)
+    let uid_opt = store.consume_recovery_token("verify_email", th, now)
+    if uid_opt is .Some(uid) {
+        let _ok = store.activate_user_email(uid, now)
+        store.append_audit(make_audit("auth.email_verified", "succeeded", "", uid, "", "password", ip_hash, ua, correlation_id, uid, "", now))
+        return .Ok(uid)
+    }
+    .Err(ksocial.kernel.AppError.bad_request("token_invalid", "verification token is invalid or expired"))
+}
+
+/// UC-AUTH-002: Sign in with email and password (AUTH-FR-006..009).
+pub fn login_with_password(
+    mut store: IdentityStore,
+    cfg: ksocial.platform.AppConfig,
+    raw_email: str,
+    password: str,
+    audience: str,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Result<IssuedSession, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let email = normalize_email(raw_email)
+    let now = ksocial.kernel.now_unix_seconds()
+    let id_hash = ksocial.kernel.sha256_hex(email)
+    if store.is_login_throttled(id_hash, now) {
+        store.record_login_attempt(id_hash, ip_hash, "throttled", "too_many_failures", now)
+        store.append_audit(make_audit("auth.login.failed", "throttled", "account_throttled", "", "", "password", ip_hash, ua, correlation_id, "", "", now))
+        return .Err(ksocial.kernel.AppError.locked("throttled", "too many failed attempts, please try again later"))
+    }
+    let user_opt = store.find_user_by_email(email)
+    let cred_opt: Option<UserCredential> = if user_opt is .Some(u) { store.find_credential(u.id) } else { .None }
+    // Constant-time timing equalization against dummy hash (AUTH-FR-009 / T-AUTH-002)
+    let dummy = "argon2id$$m=19456,t=2,p=1$$00000000000000000000000000000000$$0000000000000000000000000000000000000000000000000000000000000000"
+    let stored_hash = if cred_opt is .Some(c) { c.hash.clone() } else { dummy }
+    let ok = verify_password(password, stored_hash)
+    if !ok || user_opt is .None || cred_opt is .None {
+        store.record_login_attempt(id_hash, ip_hash, "failed", "invalid_credentials", now)
+        let uid = if user_opt is .Some(u) { u.id.clone() } else { "" }
+        store.append_audit(make_audit("auth.login.failed", "failed", "invalid_credentials", uid, "", "password", ip_hash, ua, correlation_id, "", "", now))
+        return .Err(ksocial.kernel.AppError.unauthorized("invalid_credentials", "invalid email or password"))
+    }
+    let user = user_opt ?? User { id: "", status: "", primary_email: "", email_verified_at: 0, display_name: "", locale: "vi", mfa_enabled: false, is_platform_admin: false, created_at: 0, updated_at: 0 }
+    if user.status == "pending_verification" {
+        store.record_login_attempt(id_hash, ip_hash, "failed", "email_unverified", now)
+        return .Err(ksocial.kernel.AppError.unauthorized("invalid_credentials", "invalid email or password"))
+    }
+    if user.status == "suspended" || user.status == "deleted" {
+        store.record_login_attempt(id_hash, ip_hash, "failed", "account_disabled", now)
+        return .Err(ksocial.kernel.AppError.forbidden("account_suspended", "account is not active"))
+    }
+    // Upgrade weak stored hashes transparently on login (AUTH-FR-002)
+    if needs_rehash(stored_hash, default_cost()) {
+        let rehashed: Option<str> = try hash_password(password, default_cost())
+        if rehashed is .Some(nh) { store.set_credential(user.id, nh, now) }
+    }
+    let amr: Vec<str> = ["pwd"]
+    if user.mfa_enabled { amr.push("mfa") }
+    let issued_opt = create_session(mut store, cfg, user.id, audience, "password", move amr, [], ip_hash, ua, now)
+    if issued_opt is .Some(issued) {
+        store.record_login_attempt(id_hash, ip_hash, "succeeded", "", now)
+        store.append_audit(make_audit("auth.login.succeeded", "succeeded", "", user.id, "", "password", ip_hash, ua, correlation_id, user.id, "", now))
+        return .Ok(issued)
+    }
+    .Err(ksocial.kernel.AppError.internal("could not create session"))
+}
+
+/// Request password reset (POST /v1/auth/password/forgot). Always returns Ok (202) to avoid enumeration (AUTH-FR-005).
+pub fn request_password_reset(
+    mut store: IdentityStore,
+    mut outbox: ksocial.platform.OutboxStore,
+    cfg: ksocial.platform.AppConfig,
+    raw_email: str,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Option<str> needs { std.sys.Clock, std.sys.Random } {
+    let email = normalize_email(raw_email)
+    let now = ksocial.kernel.now_unix_seconds()
+    let user_opt = store.find_user_by_email(email)
+    if user_opt is .Some(user) {
+        if user.status == "active" {
+            let raw_tok = ksocial.kernel.random_urlsafe(32)
+            store.issue_recovery_token(RecoveryToken {
+                id: ksocial.kernel.new_uuid_v7()
+                user_id: user.id.clone()
+                purpose: "reset_password"
+                token_hash: ksocial.kernel.sha256_hex(raw_tok)
+                expires_at: now + 1800
+                used_at: 0
+                created_at: now
+            }, now)
+            let link = "${cfg.app_public_url}/reset-password?token=${raw_tok}"
+            enqueue_email(mut outbox, user.id, ksocial.mail.password_reset_email(user.primary_email, cfg.mail_from, link), now)
+            store.append_audit(make_audit("auth.pwd_reset_requested", "succeeded", "", user.id, "", "password", ip_hash, ua, correlation_id, user.id, "", now))
+            return .Some(raw_tok)
+        }
+    }
+    store.append_audit(make_audit("auth.pwd_reset_requested", "neutral", "", "", "", "password", ip_hash, ua, correlation_id, "", "", now))
+    .None
+}
+
+/// Consume reset token, validate new password, update Argon2id hash, and revoke all sessions (UC-AUTH-008).
+pub fn reset_password_with_token(
+    mut store: IdentityStore,
+    raw_token: str,
+    new_password: str,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Result<(), ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let now = ksocial.kernel.now_unix_seconds()
+    let th = ksocial.kernel.sha256_hex(raw_token)
+    let uid_opt = store.consume_recovery_token("reset_password", th, now)
+    if uid_opt is .None {
+        return .Err(ksocial.kernel.AppError.bad_request("token_invalid", "reset token is invalid or expired"))
+    }
+    let uid = uid_opt ?? ""
+    let user_opt = store.find_user_by_id(uid)
+    let email = if user_opt is .Some(u) { u.primary_email.clone() } else { "" }
+    if check_password(new_password, email).len() > 0 {
+        return .Err(ksocial.kernel.AppError.bad_request("weak_password", "password does not meet the policy"))
+    }
+    let hashed: Option<str> = try hash_password(new_password, default_cost())
+    if hashed is .None {
+        return .Err(ksocial.kernel.AppError.internal("could not hash password"))
+    }
+    store.set_credential(uid, hashed ?? "", now)
+    let _rev = store.revoke_all_user_sessions(uid, "password_reset", now)
+    store.append_audit(make_audit("auth.pwd_reset", "succeeded", "", uid, "", "password", ip_hash, ua, correlation_id, uid, "", now))
+    .Ok(())
+}
+
+/// Change or set password on an authenticated session (POST /v1/me/password, AUTH-FR-008/010).
+/// Requires step-up (recent auth <= 10 min) and revokes all other sessions.
+pub fn change_password(
+    mut store: IdentityStore,
+    sess: SessionRecord,
+    current_password: str,
+    new_password: str,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Result<(), ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let now = ksocial.kernel.now_unix_seconds()
+    if !session_has_recent_auth(sess, now) {
+        return .Err(ksocial.kernel.AppError.unauthorized("recent_auth_required", "recent authentication required"))
+    }
+    let user_opt = store.find_user_by_id(sess.user_id)
+    if user_opt is .None { return .Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "user not found")) }
+    let user = user_opt ?? User { id: "", status: "", primary_email: "", email_verified_at: 0, display_name: "", locale: "vi", mfa_enabled: false, is_platform_admin: false, created_at: 0, updated_at: 0 }
+    if store.find_credential(user.id) is .Some(existing) {
+        if !verify_password(current_password, existing.hash) {
+            return .Err(ksocial.kernel.AppError.bad_request("invalid_current_password", "current password is incorrect"))
+        }
+    } else if user.email_verified_at == 0 {
+        return .Err(ksocial.kernel.AppError.bad_request("email_not_verified", "verify your email before setting a password"))
+    }
+    if check_password(new_password, user.primary_email).len() > 0 {
+        return .Err(ksocial.kernel.AppError.bad_request("weak_password", "password does not meet the policy"))
+    }
+    let hashed: Option<str> = try hash_password(new_password, default_cost())
+    if hashed is .None { return .Err(ksocial.kernel.AppError.internal("could not hash password")) }
+    store.set_credential(user.id, hashed ?? "", now)
+    let _rev = store.revoke_other_sessions(user.id, sess.id, "password_changed", now)
+    store.append_audit(make_audit("auth.pwd_change", "succeeded", "", user.id, "", "password", ip_hash, ua, correlation_id, user.id, "", now))
+    .Ok(())
+}
+
+/// Start an OIDC login/link/test transaction with PKCE S256, state, nonce, encrypted verifier, and browser binding.
+pub fn start_oidc_flow(
+    mut store: IdentityStore,
+    cfg: ksocial.platform.AppConfig,
+    purpose: str,
+    provider_key: str,
+    organization_id: str,
+    user_id: str,
+    auth_endpoint: str,
+    client_id: str,
+    redirect_uri: str,
+    return_to: str,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Result<StartedOidc, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if !return_to_is_safe(return_to) {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_return_to", "return_to must be a same-site path"))
+    }
+    let state = ksocial.kernel.random_urlsafe(32)
+    let nonce = ksocial.kernel.random_urlsafe(32)
+    let verifier = ksocial.kernel.random_urlsafe(48)
+    let binding = ksocial.kernel.random_urlsafe(32)
+    if state == "" || nonce == "" || verifier == "" || binding == "" {
+        return .Err(ksocial.kernel.AppError.internal("failed to generate OIDC entropy"))
+    }
+    let verifier_enc = ksocial.kernel.envelope_encrypt(cfg.master_key_id, cfg.master_encryption_key, "oidc:${provider_key}", verifier) ?? ""
+    if verifier_enc == "" {
+        return .Err(ksocial.kernel.AppError.internal("failed to protect PKCE verifier"))
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let url = authorization_url(auth_endpoint, client_id, redirect_uri, state, nonce, pkce_challenge(verifier))
+    store.add_transaction(AuthTransaction {
+        id: ksocial.kernel.new_uuid_v7()
+        purpose: purpose.clone()
+        provider_key: provider_key.clone()
+        organization_id: organization_id.clone()
+        user_id: user_id.clone()
+        state_hash: ksocial.kernel.sha256_hex(state)
+        nonce: nonce.clone()
+        code_verifier_enc: verifier_enc
+        redirect_uri: redirect_uri.clone()
+        return_to: return_to.clone()
+        browser_binding_hash: ksocial.kernel.sha256_hex(binding)
+        created_at: now
+        expires_at: now + 600
+        consumed_at: 0
+    })
+    let ev_name = if purpose == "link" { "auth.link.start" } else if organization_id != "" { "auth.sso.start" } else { "auth.oidc.start" }
+    store.append_audit(make_audit(ev_name, "succeeded", "", user_id, organization_id, provider_key, ip_hash, ua, correlation_id, user_id, "", now))
+    .Ok(StartedOidc { authorization_url: url, browser_binding_token: binding, state, nonce })
+}
+
+/// Complete an OIDC login callback after verifying transaction, browser binding, RFC 9207 `iss`,
+/// code exchange, JWKS signature, and claims (AUTH-OIDC-001..010).
+pub fn complete_oidc_login(
+    mut store: IdentityStore,
+    cfg: ksocial.platform.AppConfig,
+    provider_key: str,
+    issuer: str,
+    client_id: str,
+    client_secret: str,
+    token_endpoint: str,
+    jwks_uri: str,
+    supports_iss: bool,
+    allowed_algs: Vec<str>,
+    code: str,
+    state: str,
+    iss_param: Option<str>,
+    browser_binding_cookie: Option<str>,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Result<(IssuedSession, str), ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random, http.Client } {
+    let now = ksocial.kernel.now_unix_seconds()
+    let tx_opt = store.consume_transaction(ksocial.kernel.sha256_hex(state), now)
+    if tx_opt is .None {
+        store.append_audit(make_audit("auth.login.failed", "failed", "tx_invalid", "", "", provider_key, ip_hash, ua, correlation_id, "", "", now))
+        return .Err(ksocial.kernel.AppError.bad_request("tx_invalid", "authentication transaction is invalid or expired"))
+    }
+    let tx = tx_opt ?? AuthTransaction { id: "", purpose: "", provider_key: "", organization_id: "", user_id: "", state_hash: "", nonce: "", code_verifier_enc: "", redirect_uri: "", return_to: "/", browser_binding_hash: "", created_at: 0, expires_at: 0, consumed_at: 0 }
+    if tx.purpose != "login" || tx.provider_key != provider_key {
+        return .Err(ksocial.kernel.AppError.bad_request("state_mismatch", "provider mismatch"))
+    }
+    // Browser binding check prevents login CSRF (AUTH-OIDC-003)
+    if browser_binding_cookie is .Some(bb) {
+        if !ksocial.kernel.ct_eq_str(ksocial.kernel.sha256_hex(bb), tx.browser_binding_hash) {
+            store.append_audit(make_audit("auth.login.failed", "failed", "state_mismatch", "", tx.organization_id, provider_key, ip_hash, ua, correlation_id, "", "", now))
+            return .Err(ksocial.kernel.AppError.bad_request("state_mismatch", "browser binding mismatch"))
+        }
+    } else {
+        return .Err(ksocial.kernel.AppError.bad_request("state_mismatch", "missing browser binding cookie"))
+    }
+    // RFC 9207 issuer mix-up check (T-OIDC-007)
+    if check_iss_response_param(supports_iss, issuer, iss_param) is .Err(_) {
+        store.append_audit(make_audit("auth.login.failed", "failed", "iss_mismatch", "", tx.organization_id, provider_key, ip_hash, ua, correlation_id, "", "", now))
+        return .Err(ksocial.kernel.AppError.bad_request("token_invalid", "issuer mismatch"))
+    }
+    let verifier = ksocial.kernel.envelope_decrypt(cfg.master_encryption_key, "oidc:${provider_key}", tx.code_verifier_enc) ?? ""
+    if verifier == "" {
+        return .Err(ksocial.kernel.AppError.internal("could not decrypt PKCE verifier"))
+    }
+    let id_token_res = exchange_authorization_code(token_endpoint, client_id, client_secret, code, tx.redirect_uri, verifier)
+    let id_token = match id_token_res {
+        .Ok(t) => t
+        .Err(_) => {
+            store.append_audit(make_audit("auth.login.failed", "failed", "token_exchange_failed", "", tx.organization_id, provider_key, ip_hash, ua, correlation_id, "", "", now))
+            return .Err(ksocial.kernel.AppError.bad_request("token_invalid", "provider token exchange failed"))
+        }
+    }
+    let hdr_res = try jwt.peek_raw_header_with(id_token)
+    let kid = match hdr_res {
+        .Ok(h) => h.kid ?? ""
+        .Err(_) => return .Err(ksocial.kernel.AppError.bad_request("token_invalid", "malformed id token"))
+    }
+    let jwk_res = resolve_jwk_with_refresh(mut store.jwks_cache, provider_key, jwks_uri, kid, now)
+    let jwk = match jwk_res {
+        .Ok(k) => k
+        .Err(_) => {
+            store.append_audit(make_audit("auth.login.failed", "failed", "unknown_kid", "", tx.organization_id, provider_key, ip_hash, ua, correlation_id, "", "", now))
+            return .Err(ksocial.kernel.AppError.bad_request("token_invalid", "unable to verify token key"))
+        }
+    }
+    let expected = ExpectedClaims { issuer: issuer.clone(), client_id: client_id.clone(), nonce: tx.nonce.clone(), now, skew_seconds: 60 }
+    let verified_res = verify_id_token_with_jwk(id_token, jwk, allowed_algs, expected)
+    let verified = match verified_res {
+        .Ok(v) => v
+        .Err(_) => {
+            store.append_audit(make_audit("auth.login.failed", "failed", "token_invalid", "", tx.organization_id, provider_key, ip_hash, ua, correlation_id, "", "", now))
+            return .Err(ksocial.kernel.AppError.bad_request("token_invalid", "ID token validation failed"))
+        }
+    }
+    // Resolve external identity to internal user — NEVER auto-merge by email (AUTH-ID-002 / T-ID-002)
+    let email_str = verified.email ?? ""
+    let email_owned = if email_str != "" { store.find_user_by_email(email_str) is .Some(_) } else { false }
+    let resolution = resolve_login(verified, store.all_identity_links(), email_owned, cfg.registration_open)
+    let resolved_uid = match resolution {
+        .Existing(uid) => uid
+        .NewUser => {
+            let new_uid = ksocial.kernel.new_uuid_v7()
+            let _added = store.add_user(User {
+                id: new_uid.clone()
+                status: "active"
+                primary_email: email_str.clone()
+                email_verified_at: now
+                display_name: email_str.clone()
+                locale: "vi"
+                mfa_enabled: false
+                is_platform_admin: false
+                created_at: now
+                updated_at: now
+            })
+            let _linked = store.add_external_identity(ExternalIdentityRecord {
+                id: ksocial.kernel.new_uuid_v7()
+                user_id: new_uid.clone()
+                provider_key: provider_key.clone()
+                issuer: verified.issuer.clone()
+                subject: verified.subject.clone()
+                organization_id: tx.organization_id.clone()
+                email: email_str.clone()
+                email_verified: verified.email_verified
+                display_name: email_str.clone()
+                acr: ""
+                status: "active"
+                linked_at: now
+                last_login_at: now
+            })
+            new_uid
+        }
+        .Conflict => {
+            store.append_audit(make_audit("auth.login.conflict", "conflict", "identity_conflict", "", tx.organization_id, provider_key, ip_hash, ua, correlation_id, "", "", now))
+            return .Err(ksocial.kernel.AppError.conflict("identity_conflict", "sign in to your existing account and link this provider in security settings"))
+        }
+        .Denied => {
+            store.append_audit(make_audit("auth.login.failed", "denied", "identity_denied", "", tx.organization_id, provider_key, ip_hash, ua, correlation_id, "", "", now))
+            return .Err(ksocial.kernel.AppError.forbidden("access_denied", "sign in is not permitted"))
+        }
+    }
+    let user_opt = store.find_user_by_id(resolved_uid)
+    if user_opt is .Some(u) {
+        if u.status != "active" {
+            return .Err(ksocial.kernel.AppError.forbidden("account_suspended", "account is not active"))
+        }
+    }
+    let sso_list: Vec<str> = []
+    if tx.organization_id != "" { sso_list.push(tx.organization_id.clone()) }
+    let issued_opt = create_session(mut store, cfg, resolved_uid, "app", provider_key, ["fed"], move sso_list, ip_hash, ua, now)
+    if issued_opt is .Some(issued) {
+        store.append_audit(make_audit("auth.login.succeeded", "succeeded", "", resolved_uid, tx.organization_id, provider_key, ip_hash, ua, correlation_id, resolved_uid, "", now))
+        return .Ok((issued, tx.return_to))
+    }
+    .Err(ksocial.kernel.AppError.internal("failed to create session"))
+}
+
+/// Complete account linking callback (AUTH-LINK-001..008, T-LINK-001/002).
+pub fn complete_link_identity(
+    mut store: IdentityStore,
+    mut outbox: ksocial.platform.OutboxStore,
+    cfg: ksocial.platform.AppConfig,
+    sess: SessionRecord,
+    provider_key: str,
+    verified: VerifiedIdentity,
+    state: str,
+    browser_binding_cookie: Option<str>,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Result<ExternalIdentityRecord, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let now = ksocial.kernel.now_unix_seconds()
+    let tx_opt = store.consume_transaction(ksocial.kernel.sha256_hex(state), now)
+    if tx_opt is .None {
+        return .Err(ksocial.kernel.AppError.bad_request("link_transaction_invalid", "link transaction is invalid or expired"))
+    }
+    let tx = tx_opt ?? AuthTransaction { id: "", purpose: "", provider_key: "", organization_id: "", user_id: "", state_hash: "", nonce: "", code_verifier_enc: "", redirect_uri: "", return_to: "/", browser_binding_hash: "", created_at: 0, expires_at: 0, consumed_at: 0 }
+    // AUTH-LINK-003 / T-LINK-002: Callback session user MUST match transaction user
+    if tx.purpose != "link" || tx.user_id != sess.user_id || tx.provider_key != provider_key {
+        store.append_audit(make_audit("auth.link.failed", "failed", "session_user_mismatch", sess.user_id, "", provider_key, ip_hash, ua, correlation_id, sess.user_id, "", now))
+        return .Err(ksocial.kernel.AppError.forbidden("link_transaction_invalid", "link transaction does not belong to this session"))
+    }
+    if browser_binding_cookie is .Some(bb) {
+        if !ksocial.kernel.ct_eq_str(ksocial.kernel.sha256_hex(bb), tx.browser_binding_hash) {
+            return .Err(ksocial.kernel.AppError.bad_request("link_transaction_invalid", "browser binding mismatch"))
+        }
+    }
+    let auth_age = if now >= sess.auth_time { now - sess.auth_time } else { 0 }
+    if check_link(verified, store.all_identity_links(), sess.user_id, auth_age) is .Some(err) {
+        return match err {
+            .RecentAuthRequired => .Err(ksocial.kernel.AppError.unauthorized("recent_auth_required", "recent authentication required"))
+            .AlreadyLinkedElsewhere => {
+                store.append_audit(make_audit("auth.link.conflict", "conflict", "identity_already_linked", sess.user_id, "", provider_key, ip_hash, ua, correlation_id, sess.user_id, "", now))
+                .Err(ksocial.kernel.AppError.conflict("identity_already_linked", "this external identity is already linked to another account"))
+            }
+            _ => .Err(ksocial.kernel.AppError.conflict("link_rejected", "cannot link identity"))
+        }
+    }
+    let v_email = if verified.email is .Some(e) { e.clone() } else { "" }
+    let rec = ExternalIdentityRecord {
+        id: ksocial.kernel.new_uuid_v7()
+        user_id: sess.user_id.clone()
+        provider_key: provider_key.clone()
+        issuer: verified.issuer.clone()
+        subject: verified.subject.clone()
+        organization_id: tx.organization_id.clone()
+        email: v_email.clone()
+        email_verified: verified.email_verified
+        display_name: v_email
+        acr: ""
+        status: "active"
+        linked_at: now
+        last_login_at: now
+    }
+    let rec_copy = ExternalIdentityRecord {
+        id: rec.id.clone(), user_id: rec.user_id.clone(), provider_key: rec.provider_key.clone(),
+        issuer: rec.issuer.clone(), subject: rec.subject.clone(), organization_id: rec.organization_id.clone(),
+        email: rec.email.clone(), email_verified: rec.email_verified, display_name: rec.display_name.clone(),
+        acr: rec.acr.clone(), status: rec.status.clone(), linked_at: rec.linked_at, last_login_at: rec.last_login_at
+    }
+    if !store.add_external_identity(move rec) {
+        return .Err(ksocial.kernel.AppError.conflict("identity_already_linked", "this external identity is already linked"))
+    }
+    store.append_audit(make_audit("auth.link.succeeded", "succeeded", "", sess.user_id, "", provider_key, ip_hash, ua, correlation_id, sess.user_id, "", now))
+    if store.find_user_by_id(sess.user_id) is .Some(u) {
+        let notice = ksocial.mail.OutgoingEmail {
+            to: u.primary_email.clone()
+            from: cfg.mail_from.clone()
+            subject: "New sign-in method linked to your KSocial account"
+            html: "<p>A ${provider_key} sign-in method was linked to your account.</p>"
+            text: "A ${provider_key} sign-in method was linked to your account."
+        }
+        enqueue_email(mut outbox, u.id, notice, now)
+    }
+    .Ok(rec_copy)
+}
+
+/// Unlink an external identity with last-method & org-policy protection (AUTH-LINK-007 / T-LINK-003).
+pub fn unlink_identity(
+    mut store: IdentityStore,
+    mut outbox: ksocial.platform.OutboxStore,
+    cfg: ksocial.platform.AppConfig,
+    sess: SessionRecord,
+    identity_id: str,
+    required_by_org: bool,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Result<(), ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let now = ksocial.kernel.now_unix_seconds()
+    let auth_age = if now >= sess.auth_time { now - sess.auth_time } else { 0 }
+    let total = store.count_usable_methods(sess.user_id)
+    let remaining = if total > 0 { total - 1 } else { 0 }
+    if check_unlink(remaining, required_by_org, auth_age) is .Some(err) {
+        return match err {
+            .RecentAuthRequired => .Err(ksocial.kernel.AppError.unauthorized("recent_auth_required", "recent authentication required"))
+            .RequiredByOrganization => .Err(ksocial.kernel.AppError.conflict("provider_required_by_org", "provider is required by organization policy"))
+            .LastAuthMethod => .Err(ksocial.kernel.AppError.conflict("last_auth_method", "cannot remove your last sign-in method"))
+            _ => .Err(ksocial.kernel.AppError.conflict("unlink_rejected", "cannot unlink provider"))
+        }
+    }
+    let removed = store.remove_external_identity(sess.user_id, identity_id)
+    if removed is .None {
+        return .Err(ksocial.kernel.AppError.not_found("identity_not_found", "linked identity not found"))
+    }
+    let rem = removed ?? ExternalIdentityRecord { id: "", user_id: "", provider_key: "", issuer: "", subject: "", organization_id: "", email: "", email_verified: false, display_name: "", acr: "", status: "", linked_at: 0, last_login_at: 0 }
+    store.append_audit(make_audit("auth.unlink", "succeeded", "", sess.user_id, "", rem.provider_key, ip_hash, ua, correlation_id, sess.user_id, "", now))
+    if store.find_user_by_id(sess.user_id) is .Some(u) {
+        let notice = ksocial.mail.OutgoingEmail {
+            to: u.primary_email.clone()
+            from: cfg.mail_from.clone()
+            subject: "Sign-in method unlinked from your KSocial account"
+            html: "<p>Your ${rem.provider_key} sign-in method was removed.</p>"
+            text: "Your ${rem.provider_key} sign-in method was removed."
+        }
+        enqueue_email(mut outbox, u.id, notice, now)
+    }
+    .Ok(())
+}
+
+test "full register -> verify -> login -> reset password -> throttle lifecycle (T-AUTH-001..003)" {
+    provide { std.sys.Host } {
+        let store = IdentityStore.empty()
+        let outbox = ksocial.platform.OutboxStore.new()
+        let cfg = ksocial.platform.load_config()
+        cfg.require_email_verification = true
+
+        let reg = register_with_password(mut store, mut outbox, cfg, "Alice@Example.com", "correct horse battery staple", "Alice", "ip1", "ua", "cor1")
+        assert reg is .Ok(_)
+        let token = match reg {
+            .Ok(r) => r.verification_token ?? ""
+            .Err(_) => ""
+        }
+        assert token != ""
+        // Unverified account cannot login (T-AUTH-001)
+        assert login_with_password(mut store, cfg, "alice@example.com", "correct horse battery staple", "app", "ip1", "ua", "cor2") is .Err(_)
+        // Verify email activates account
+        assert verify_email_token(mut store, token, "ip1", "ua", "cor3") is .Ok(_)
+        // Login succeeds
+        let logged = login_with_password(mut store, cfg, "alice@example.com", "correct horse battery staple", "app", "ip1", "ua", "cor4")
+        assert logged is .Ok(_)
+        // Forgot + reset password revokes previous sessions
+        let reset_tok = request_password_reset(mut store, mut outbox, cfg, "alice@example.com", "ip1", "ua", "cor5") ?? ""
+        assert reset_tok != ""
+        assert reset_password_with_token(mut store, reset_tok, "a brand new strong passphrase", "ip1", "ua", "cor6") is .Ok(_)
+        // Reuse of reset token rejected (T-AUTH-003)
+        assert reset_password_with_token(mut store, reset_tok, "another strong passphrase!!", "ip1", "ua", "cor7") is .Err(_)
+        // New password works
+        assert login_with_password(mut store, cfg, "alice@example.com", "a brand new strong passphrase", "app", "ip1", "ua", "cor8") is .Ok(_)
+    }
+}
+
+test "full oidc callback login with fake ed25519 issuer and no email auto-merge (T-OIDC-001, T-ID-002)" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let seed: [u8; 32] = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8]
+        let sk = jwt.SigningKey.ed25519_from_array(seed)
+        let pk = std.crypto.ed25519_public(seed)
+        let jwks_json = "{\"keys\":[{\"kid\":\"k1\",\"kty\":\"OKP\",\"alg\":\"EdDSA\",\"x\":\"${ksocial.kernel.base64url(pk)}\",\"n\":\"\",\"e\":\"\"}]}"
+        http.ClientStubCtrl.on_get("/oidc/jwks", 200, jwks_json)
+
+        let store = IdentityStore.empty()
+        let cfg = ksocial.platform.load_config()
+        let started = start_oidc_flow(mut store, cfg, "login", "kauth", "", "", "https://auth.kwork.io.vn/oidc/auth", "cid-1", "http://localhost:8080/v1/auth/providers/kauth/callback", "/inbox", "ip1", "ua", "cor1")
+        assert started is .Ok(_)
+        let st = match started {
+            .Ok(s) => s
+            .Err(_) => StartedOidc { authorization_url: "", browser_binding_token: "", state: "", nonce: "" }
+        }
+        let now = ksocial.kernel.now_unix_seconds()
+        let payload = RawIdTokenPayload {
+            iss: "https://auth.kwork.io.vn/oidc"
+            sub: "kauth-sub-1"
+            aud: "cid-1"
+            exp: now + 300
+            iat: now
+            nonce: st.nonce.clone()
+            email: "newuser@example.com"
+            email_verified: true
+            name: "New User"
+            acr: "urn:k-sso:acr:password"
+        }
+        let id_tok = jwt.sign_typed(jwt.Header.with_kid(.EdDSA, "k1"), payload, sk)?
+        http.ClientStubCtrl.on_post("/oidc/token", 200, "{\"id_token\":\"${id_tok}\"}")
+
+        let done = complete_oidc_login(
+            mut store, cfg, "kauth", "https://auth.kwork.io.vn/oidc", "cid-1", "secret",
+            "https://auth.kwork.io.vn/oidc/token", "https://auth.kwork.io.vn/oidc/jwks",
+            true, ["EdDSA", "RS256"], "auth-code-123", st.state,
+            .Some("https://auth.kwork.io.vn/oidc"), .Some(st.browser_binding_token),
+            "ip1", "ua", "cor2",
+        )
+        assert done is .Ok(_)
+    }
+}

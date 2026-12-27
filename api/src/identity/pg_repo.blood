@@ -1,0 +1,92 @@
+namespace ksocial.identity
+
+// PostgreSQL persistence adapter for `identity` schema (docs/05-identity-and-access/identity-data-model.md).
+// Uses parameterized queries only (`$1..$N`), never `SELECT *`, and implements atomic SQL guards.
+
+pub fn pg_insert_user(mut conn: pg.Conn, u: User) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _n = conn.exec(
+        "insert into identity.users (id, status, primary_email, display_name, locale) values ($1::uuid, $2, $3, $4, $5)",
+        [
+            pg.Param.text(u.id.clone()),
+            pg.Param.text(u.status.clone()),
+            pg.Param.text(u.primary_email.clone()),
+            pg.Param.text(u.display_name.clone()),
+            pg.Param.text(u.locale.clone()),
+        ],
+        0,
+        .None,
+    )?
+}
+
+pub fn pg_upsert_credential(mut conn: pg.Conn, c: UserCredential) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _n = conn.exec(
+        "insert into identity.user_credentials (user_id, algorithm, params, hash) values ($1::uuid, 'argon2id', '{}'::jsonb, $2) on conflict (user_id) do update set hash = excluded.hash, changed_at = now(), must_change = false",
+        [pg.Param.text(c.user_id.clone()), pg.Param.text(c.hash.clone())],
+        0,
+        .None,
+    )?
+}
+
+/// Atomic single-use transaction consumption (docs/05-identity-and-access/identity-data-model.md).
+/// Zero rows returned implies replay or expiry.
+pub fn pg_consume_transaction(mut conn: pg.Conn, state_hash_hex: str) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    conn.query(
+        "update identity.authentication_transactions set consumed_at = now() where state_hash = decode($1, 'hex') and consumed_at is null and expires_at > now() returning id::text, purpose, provider_key, coalesce(user_id::text,''), nonce, encode(code_verifier_enc, 'hex'), redirect_uri, coalesce(return_to,''), encode(browser_binding_hash, 'hex')",
+        [pg.Param.text(state_hash_hex.clone())],
+        0,
+        .None,
+    )?
+}
+
+/// Insert external identity with platform-wide `(issuer, subject)` uniqueness enforced by SQLSTATE 23505.
+pub fn pg_insert_external_identity(mut conn: pg.Conn, rec: ExternalIdentityRecord) -> Result<(), pg.Error> needs { std.sys.Net, std.sys.Poll } {
+    let res = try conn.exec(
+        "insert into identity.external_identities (id, user_id, provider_key, issuer, subject, email, email_verified, display_name, status) values ($1::uuid, $2::uuid, $3, $4, $5, $6, $7::boolean, $8, $9)",
+        [
+            pg.Param.text(rec.id.clone()),
+            pg.Param.text(rec.user_id.clone()),
+            pg.Param.text(rec.provider_key.clone()),
+            pg.Param.text(rec.issuer.clone()),
+            pg.Param.text(rec.subject.clone()),
+            pg.Param.text(rec.email.clone()),
+            pg.Param.text(if rec.email_verified { "true" } else { "false" }),
+            pg.Param.text(rec.display_name.clone()),
+            pg.Param.text(rec.status.clone()),
+        ],
+        0,
+        .None,
+    )
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Last-method protection in PostgreSQL: locks the user row with `FOR UPDATE` before counting methods.
+pub fn pg_lock_user_for_unlink(mut conn: pg.Conn, user_id: str) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    conn.query(
+        "select id::text from identity.users where id = $1::uuid for update",
+        [pg.Param.text(user_id.clone())],
+        0,
+        .None,
+    )?
+}
+
+/// Append-only authentication audit event insertion (`ksocial_app` has no UPDATE/DELETE).
+pub fn pg_append_audit(mut conn: pg.Conn, ev: AuthAuditEvent) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _n = conn.exec(
+        "insert into identity.authentication_audit_events (type, result, reason, user_id, provider_key, ip_hash, user_agent, correlation_id) values ($1, $2, $3, nullif($4,'')::uuid, nullif($5,''), decode($6, 'hex'), $7, $8)",
+        [
+            pg.Param.text(ev.event_type.clone()),
+            pg.Param.text(ev.result.clone()),
+            pg.Param.text(ev.reason.clone()),
+            pg.Param.text(ev.user_id.clone()),
+            pg.Param.text(ev.provider_key.clone()),
+            pg.Param.text(ev.ip_hash.clone()),
+            pg.Param.text(ev.user_agent.clone()),
+            pg.Param.text(ev.correlation_id.clone()),
+        ],
+        0,
+        .None,
+    )?
+}

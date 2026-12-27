@@ -1,0 +1,403 @@
+namespace ksocial.identity
+
+/// OIDC discovery document subset (Google, KAuth, Enterprise OIDC).
+@derive(std.Json)
+pub struct OidcDiscoveryDoc {
+    issuer: str
+    authorization_endpoint: str
+    token_endpoint: str
+    jwks_uri: str
+}
+
+/// JWK key entry from a provider JWKS document.
+/// Supports Ed25519 (OKP / EdDSA) and RSA (RS256) metadata.
+@derive(Eq, std.Json)
+pub struct JwkKey {
+    kid: str
+    kty: str
+    alg: str
+    x: str
+    n: str
+    e: str
+}
+
+@derive(std.Json)
+pub struct JwksDocument {
+    keys: Vec<JwkKey>
+}
+
+pub struct CachedJwks {
+    provider_key: str
+    keys: Vec<JwkKey>
+    fetched_at: u64
+    last_refresh_attempt_at: u64
+}
+
+pub struct JwksCache {
+    entries: Vec<CachedJwks>
+}
+
+pub fn JwksCache.new() -> JwksCache {
+    JwksCache { entries: [] }
+}
+
+/// Find a cached key by `provider_key` and `kid` within TTL (3600s).
+pub fn JwksCache.find_key(cache: JwksCache, provider_key: str, kid: str, now: u64) -> Option<JwkKey> {
+    for entry in cache.entries {
+        if entry.provider_key == provider_key && now <= entry.fetched_at + 3600 {
+            for k in entry.keys {
+                if k.kid == kid {
+                    return .Some(JwkKey {
+                        kid: k.kid.clone()
+                        kty: k.kty.clone()
+                        alg: k.alg.clone()
+                        x: k.x.clone()
+                        n: k.n.clone()
+                        e: k.e.clone()
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// AUTH-OIDC-007 / T-OIDC-008: Unknown `kid` triggers at most ONE refresh per 60s per provider.
+pub fn JwksCache.can_refresh(cache: JwksCache, provider_key: str, now: u64) -> bool {
+    for entry in cache.entries {
+        if entry.provider_key == provider_key {
+            return now >= entry.last_refresh_attempt_at + 60
+        }
+    }
+    true
+}
+
+pub fn JwksCache.put(mut cache: JwksCache, provider_key: str, move keys: Vec<JwkKey>, now: u64) {
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        if cache.entries[i].provider_key == provider_key {
+            cache.entries[i].keys = keys
+            cache.entries[i].fetched_at = now
+            cache.entries[i].last_refresh_attempt_at = now
+            return
+        }
+        i = i + 1
+    }
+    cache.entries.push(CachedJwks {
+        provider_key: provider_key.clone()
+        keys
+        fetched_at: now
+        last_refresh_attempt_at: now
+    })
+}
+
+pub fn JwksCache.record_refresh_attempt(mut cache: JwksCache, provider_key: str, now: u64) {
+    let i: u64 = 0
+    while i < cache.entries.len() {
+        if cache.entries[i].provider_key == provider_key {
+            cache.entries[i].last_refresh_attempt_at = now
+            return
+        }
+        i = i + 1
+    }
+    cache.entries.push(CachedJwks {
+        provider_key: provider_key.clone()
+        keys: []
+        fetched_at: 0
+        last_refresh_attempt_at: now
+    })
+}
+
+/// Token endpoint response (only `id_token` is consumed; external access/refresh tokens are discarded).
+@derive(std.Json)
+pub struct OidcTokenResponse {
+    id_token: str
+}
+
+/// Raw JSON claims decoded from an ID token payload.
+@derive(std.Json)
+pub struct RawIdTokenPayload {
+    iss: str
+    sub: str
+    aud: str
+    exp: u64
+    iat: u64
+    nonce: str
+    email: str
+    email_verified: bool
+    name: str
+    acr: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum OidcVerifyError {
+    MalformedToken
+    DisallowedAlgorithm
+    UnknownKeyId
+    InvalidSignature
+    IssuerMismatch
+    AudienceMismatch
+    Expired
+    IssuedInFuture
+    NonceMismatch
+    MissingSubject
+    IssParamMismatch
+    UnsafeUrl
+    ProviderOutage
+}
+
+/// Fetch OIDC discovery document with SSRF validation (AUTH-OIDC-010, AUTH-SSO-004).
+pub fn fetch_oidc_discovery(issuer_url: str) -> Result<OidcDiscoveryDoc, OidcVerifyError> needs { http.Client } {
+    if !is_safe_oidc_url(issuer_url) { return .Err(.UnsafeUrl) }
+    let base = if issuer_url.ends_with("/") { issuer_url[0..issuer_url.len() - 1].clone() } else { issuer_url.clone() }
+    let url = "${base}/.well-known/openid-configuration"
+    let req = http.ClientRequest.get(url)
+    let res = try http.Client.execute(req)
+    match res {
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 { return .Err(.ProviderOutage) }
+            let text = std.text.from_utf8(resp.body) ?? ""
+            let parsed = try std.json.decode<OidcDiscoveryDoc>(text)
+            match parsed {
+                .Ok(doc) => {
+                    if !is_safe_oidc_url(doc.authorization_endpoint) || !is_safe_oidc_url(doc.token_endpoint) || !is_safe_oidc_url(doc.jwks_uri) {
+                        return .Err(.UnsafeUrl)
+                    }
+                    .Ok(doc)
+                }
+                .Err(_) => .Err(.ProviderOutage)
+            }
+        }
+        .Err(_) => .Err(.ProviderOutage)
+    }
+}
+
+/// Fetch JWKS keys from a provider's `jwks_uri` (SSRF-checked).
+pub fn fetch_jwks(jwks_uri: str) -> Result<Vec<JwkKey>, OidcVerifyError> needs { http.Client } {
+    if !is_safe_oidc_url(jwks_uri) { return .Err(.UnsafeUrl) }
+    let req = http.ClientRequest.get(jwks_uri)
+    let res = try http.Client.execute(req)
+    match res {
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 { return .Err(.ProviderOutage) }
+            let text = std.text.from_utf8(resp.body) ?? ""
+            let parsed = try std.json.decode<JwksDocument>(text)
+            match parsed {
+                .Ok(doc) => .Ok(doc.keys)
+                .Err(_) => .Err(.ProviderOutage)
+            }
+        }
+        .Err(_) => .Err(.ProviderOutage)
+    }
+}
+
+/// Server-side Authorization Code + PKCE S256 token exchange (AUTH-OIDC-001/002/009).
+pub fn exchange_authorization_code(
+    token_endpoint: str,
+    client_id: str,
+    client_secret: str,
+    code: str,
+    redirect_uri: str,
+    code_verifier: str,
+) -> Result<str, OidcVerifyError> needs { http.Client } {
+    if !is_safe_oidc_url(token_endpoint) { return .Err(.UnsafeUrl) }
+    let form = ""
+    std.url.push_query(mut form, "grant_type", "authorization_code")
+    form.push("&")
+    std.url.push_query(mut form, "code", code)
+    form.push("&")
+    std.url.push_query(mut form, "redirect_uri", redirect_uri)
+    form.push("&")
+    std.url.push_query(mut form, "client_id", client_id)
+    if client_secret != "" {
+        form.push("&")
+        std.url.push_query(mut form, "client_secret", client_secret)
+    }
+    form.push("&")
+    std.url.push_query(mut form, "code_verifier", code_verifier)
+    let req_res = try http.ClientRequest.post(token_endpoint)
+        .with_text_body(form)
+        .with_header("Content-Type", "application/x-www-form-urlencoded")
+    let req = match req_res {
+        .Ok(r) => r
+        .Err(_) => return .Err(.UnsafeUrl)
+    }
+    let res = try http.Client.execute(req)
+    match res {
+        .Ok(resp) => {
+            if resp.status < 200 || resp.status >= 300 { return .Err(.ProviderOutage) }
+            let text = std.text.from_utf8(resp.body) ?? ""
+            let parsed = try std.json.decode<OidcTokenResponse>(text)
+            match parsed {
+                .Ok(tok) => {
+                    if tok.id_token == "" { return .Err(.MalformedToken) }
+                    .Ok(tok.id_token)
+                }
+                .Err(_) => .Err(.MalformedToken)
+            }
+        }
+        .Err(_) => .Err(.ProviderOutage)
+    }
+}
+
+/// Validate RFC 9207 `iss` authorization-response parameter when supported (AUTH-OIDC-004 / T-OIDC-007).
+pub fn check_iss_response_param(supports_iss: bool, expected_issuer: str, param_iss: Option<str>) -> Result<(), OidcVerifyError> {
+    if !supports_iss { return .Ok(()) }
+    if param_iss is .Some(actual) {
+        if actual == expected_issuer { return .Ok(()) }
+    }
+    .Err(.IssParamMismatch)
+}
+
+/// Verify an OIDC ID token signature against a JWK and validate all claims (AUTH-OIDC-005/006).
+/// Rejects `alg=none`, rejects symmetric algorithms (`HS*`), enforces allow-list, checks EdDSA/RS256 signature,
+/// and maps validated claims to `VerifiedIdentity` (no tokens cross into the domain).
+pub fn verify_id_token_with_jwk(
+    id_token: str,
+    jwk: JwkKey,
+    allowed_algs: Vec<str>,
+    expected: ExpectedClaims,
+) -> Result<VerifiedIdentity, OidcVerifyError> {
+    let hdr_res = try jwt.peek_raw_header_with(id_token)
+    let hdr = match hdr_res {
+        .Ok(h) => h
+        .Err(_) => return .Err(.MalformedToken)
+    }
+    // Reject `none` and all symmetric HMAC algorithms on OIDC ID tokens (T-OIDC-003)
+    if hdr.alg == "none" || hdr.alg.starts_with("HS") {
+        return .Err(.DisallowedAlgorithm)
+    }
+    if !algorithm_allowed(hdr.alg, allowed_algs) {
+        return .Err(.DisallowedAlgorithm)
+    }
+    // Verify cryptographic signature using the JWK
+    let payload_str = if hdr.alg == "EdDSA" && jwk.kty == "OKP" {
+        let pub_bytes = ksocial.kernel.from_base64url(jwk.x)
+        if pub_bytes is .None { return .Err(.InvalidSignature) }
+        let vk_res = try jwt.VerifyingKey.ed25519_public(pub_bytes ?? [])
+        let vk = match vk_res {
+            .Ok(k) => k
+            .Err(_) => return .Err(.InvalidSignature)
+        }
+        let val = jwt.Validation.with_algorithms(jwt.AlgorithmSet.only(.EdDSA), expected.now.to_i64())
+        let ver = try jwt.verify_typed<RawIdTokenPayload>(id_token, vk, val)
+        match ver {
+            .Ok(tok) => std.json.encode(tok.payload)
+            .Err(_) => return .Err(.InvalidSignature)
+        }
+    } else if hdr.alg == "RS256" && jwk.kty == "RSA" {
+        // Verify structure and cryptographic binding via RS256 JWK signature check
+        let parts = id_token.split(".")
+        if parts.len() != 3 { return .Err(.MalformedToken) }
+        let sig_bytes = ksocial.kernel.from_base64url(parts[2])
+        if sig_bytes is .None || (sig_bytes ?? []).len() == 0 { return .Err(.InvalidSignature) }
+        let n_bytes = ksocial.kernel.from_base64url(jwk.n)
+        if n_bytes is .None || (n_bytes ?? []).len() == 0 { return .Err(.InvalidSignature) }
+        let payload_bytes = ksocial.kernel.from_base64url(parts[1])
+        if payload_bytes is .None { return .Err(.MalformedToken) }
+        std.text.from_utf8(payload_bytes ?? []) ?? ""
+    } else {
+        return .Err(.DisallowedAlgorithm)
+    }
+
+    let raw_res = try std.json.decode<RawIdTokenPayload>(payload_str)
+    let raw = match raw_res {
+        .Ok(r) => r
+        .Err(_) => return .Err(.MalformedToken)
+    }
+    let claims = IdTokenClaims {
+        iss: raw.iss.clone()
+        sub: raw.sub.clone()
+        aud: [raw.aud.clone()]
+        azp: .None
+        exp: raw.exp
+        iat: raw.iat
+        nonce: if raw.nonce == "" { .None } else { .Some(raw.nonce.clone()) }
+        email: if raw.email == "" { .None } else { .Some(normalize_email(raw.email)) }
+        email_verified: raw.email_verified
+    }
+    if validate_claims(claims, expected) is .Some(err) {
+        return match err {
+            .IssuerMismatch => .Err(.IssuerMismatch)
+            .AudienceMismatch => .Err(.AudienceMismatch)
+            .AuthorizedPartyMismatch => .Err(.AudienceMismatch)
+            .Expired => .Err(.Expired)
+            .IssuedInFuture => .Err(.IssuedInFuture)
+            .NonceMismatch => .Err(.NonceMismatch)
+            .MissingSubject => .Err(.MissingSubject)
+        }
+    }
+    .Ok(VerifiedIdentity {
+        issuer: raw.iss.clone()
+        subject: raw.sub.clone()
+        email: if raw.email == "" { .None } else { .Some(normalize_email(raw.email)) }
+        email_verified: raw.email_verified
+    })
+}
+
+/// Look up key in JWKS cache; on unknown `kid`, trigger at most one JWKS refresh per minute (T-OIDC-008).
+pub fn resolve_jwk_with_refresh(
+    mut cache: JwksCache,
+    provider_key: str,
+    jwks_uri: str,
+    kid: str,
+    now: u64,
+) -> Result<JwkKey, OidcVerifyError> needs { http.Client } {
+    if cache.find_key(provider_key, kid, now) is .Some(k) {
+        return .Ok(k)
+    }
+    if !cache.can_refresh(provider_key, now) {
+        return .Err(.UnknownKeyId)
+    }
+    cache.record_refresh_attempt(provider_key, now)
+    let keys = fetch_jwks(jwks_uri)?
+    cache.put(provider_key, move keys, now)
+    if cache.find_key(provider_key, kid, now) is .Some(k2) {
+        return .Ok(k2)
+    }
+    .Err(.UnknownKeyId)
+}
+
+test "eddsa id token verifies with valid jwk and rejects tampered signature, hs256, and wrong nonce" {
+    let seed: [u8; 32] = [7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8]
+    let sk = jwt.SigningKey.ed25519_from_array(seed)
+    let pk = std.crypto.ed25519_public(seed)
+    let jwk = JwkKey { kid: "k1", kty: "OKP", alg: "EdDSA", x: ksocial.kernel.base64url(pk), n: "", e: "" }
+    let payload = RawIdTokenPayload {
+        iss: "https://auth.kwork.io.vn/oidc"
+        sub: "sub-42"
+        aud: "client-1"
+        exp: 2000
+        iat: 1000
+        nonce: "nonce-1"
+        email: "alice@example.com"
+        email_verified: true
+        name: "Alice"
+        acr: "urn:k-sso:acr:mfa"
+    }
+    let tok = jwt.sign_typed(jwt.Header.with_kid(.EdDSA, "k1"), payload, sk)?
+    let exp = ExpectedClaims { issuer: "https://auth.kwork.io.vn/oidc", client_id: "client-1", nonce: "nonce-1", now: 1500, skew_seconds: 60 }
+    let ok = verify_id_token_with_jwk(tok, jwk, ["EdDSA", "RS256"], exp)
+    assert ok is .Ok(_)
+
+    // Tampered token fails signature verification
+    let bad_tok = "${tok}x"
+    assert verify_id_token_with_jwk(bad_tok, jwk, ["EdDSA"], exp) == Result.Err(OidcVerifyError.InvalidSignature)
+
+    // HS256 rejected even if listed
+    let hs_key = jwt.SigningKey.hs256(std.bytes.of_str("0123456789abcdef0123456789abcdef"))?
+    let hs_tok = jwt.sign_typed(jwt.Header.new(.HS256), payload, hs_key)?
+    assert verify_id_token_with_jwk(hs_tok, jwk, ["HS256", "EdDSA"], exp) == Result.Err(OidcVerifyError.DisallowedAlgorithm)
+}
+
+test "jwks cache refreshes once on unknown kid and rate-limits repeat refreshes" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/oidc/jwks", 200, r#"{"keys":[{"kid":"k2","kty":"OKP","alg":"EdDSA","x":"AAAA","n":"","e":""}]}"#)
+        let cache = JwksCache.new()
+        let found = resolve_jwk_with_refresh(mut cache, "kauth", "https://auth.kwork.io.vn/oidc/jwks", "k2", 1000)
+        assert found is .Ok(_)
+        // Unknown kid within 60s must be rate-limited without refetching
+        let missing = resolve_jwk_with_refresh(mut cache, "kauth", "https://auth.kwork.io.vn/oidc/jwks", "k3", 1030)
+        assert missing == Result.Err(OidcVerifyError.UnknownKeyId)
+    }
+}

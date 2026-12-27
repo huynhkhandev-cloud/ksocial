@@ -1,6 +1,7 @@
 namespace ksocial.identity
 
 /// A provider identity verified by the protocol adapter. Never contains tokens.
+@derive(Eq, Show)
 pub struct VerifiedIdentity {
     issuer: str
     subject: str
