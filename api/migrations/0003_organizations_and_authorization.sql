@@ -1,6 +1,6 @@
 -- Organizations & Authorization schemas with PostgreSQL Row-Level Security (ADR-003).
 create schema if not exists organizations;
-create schema if not exists authorization;
+create schema if not exists "authorization";
 
 create table organizations.organizations (
   id uuid primary key,
@@ -98,7 +98,7 @@ create table organizations.outbox_events (
 );
 
 -- Authorization schema
-create table authorization.roles (
+create table "authorization".roles (
   id uuid primary key,
   tenant_id uuid,
   scope text not null check (scope in ('platform','organization','workspace','team')),
@@ -109,23 +109,23 @@ create table authorization.roles (
   constraint roles_scope_name_uq unique (tenant_id, scope, name)
 );
 
-create table authorization.role_permissions (
-  role_id uuid not null references authorization.roles(id) on delete cascade,
+create table "authorization".role_permissions (
+  role_id uuid not null references "authorization".roles(id) on delete cascade,
   permission text not null,
   primary key (role_id, permission)
 );
 
-create table authorization.role_assignments (
+create table "authorization".role_assignments (
   id uuid primary key,
   tenant_id uuid,
   user_id uuid not null,
-  role_id uuid not null references authorization.roles(id) on delete cascade,
+  role_id uuid not null references "authorization".roles(id) on delete cascade,
   scope_id uuid,
   granted_by uuid,
   expires_at timestamptz,
   created_at timestamptz not null default now()
 );
-create index role_assignments_lookup_idx on authorization.role_assignments (tenant_id, user_id);
+create index role_assignments_lookup_idx on "authorization".role_assignments (tenant_id, user_id);
 
 -- Row-Level Security for tenant-scoped organization tables
 alter table organizations.memberships enable row level security;
@@ -160,5 +160,5 @@ create policy org_login_policy_tenant_isolation on organizations.organization_lo
 
 grant usage on schema organizations to ksocial_app;
 grant select, insert, update, delete on all tables in schema organizations to ksocial_app;
-grant usage on schema authorization to ksocial_app;
-grant select, insert, update, delete on all tables in schema authorization to ksocial_app;
+grant usage on schema "authorization" to ksocial_app;
+grant select, insert, update, delete on all tables in schema "authorization" to ksocial_app;
