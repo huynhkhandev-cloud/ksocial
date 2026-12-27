@@ -569,26 +569,33 @@ pub fn complete_oidc_login(
 }
 
 /// Complete account linking callback (AUTH-LINK-001..008, T-LINK-001/002).
-pub fn complete_link_identity(
+/// Consumes the one-time link transaction first, validates session user & browser binding,
+/// decrypts the PKCE verifier, exchanges the authorization code, verifies ID token & nonce, and inserts the link.
+pub fn complete_link_oidc_callback(
     mut store: IdentityStore,
     mut outbox: ksocial.platform.OutboxStore,
     cfg: ksocial.platform.AppConfig,
     sess: SessionRecord,
     provider_key: str,
-    verified: VerifiedIdentity,
+    issuer: str,
+    client_id: str,
+    client_secret: str,
+    token_endpoint: str,
+    jwks_uri: str,
+    allowed_algs: Vec<str>,
+    code: str,
     state: str,
     browser_binding_cookie: Option<str>,
     ip_hash: str,
     ua: str,
     correlation_id: str,
-) -> Result<ExternalIdentityRecord, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+) -> Result<ExternalIdentityRecord, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client } {
     let now = ksocial.kernel.now_unix_seconds()
     let tx_opt = store.consume_transaction(ksocial.kernel.sha256_hex(state), now)
     if tx_opt is .None {
         return .Err(ksocial.kernel.AppError.bad_request("link_transaction_invalid", "link transaction is invalid or expired"))
     }
     let tx = tx_opt ?? AuthTransaction { id: "", purpose: "", provider_key: "", organization_id: "", user_id: "", state_hash: "", nonce: "", code_verifier_enc: "", redirect_uri: "", return_to: "/", browser_binding_hash: "", created_at: 0, expires_at: 0, consumed_at: 0 }
-    // AUTH-LINK-003 / T-LINK-002: Callback session user MUST match transaction user
     if tx.purpose != "link" || tx.user_id != sess.user_id || tx.provider_key != provider_key {
         store.append_audit(make_audit("auth.link.failed", "failed", "session_user_mismatch", sess.user_id, "", provider_key, ip_hash, ua, correlation_id, sess.user_id, "", now))
         return .Err(ksocial.kernel.AppError.forbidden("link_transaction_invalid", "link transaction does not belong to this session"))
@@ -597,7 +604,44 @@ pub fn complete_link_identity(
         if !ksocial.kernel.ct_eq_str(ksocial.kernel.sha256_hex(bb), tx.browser_binding_hash) {
             return .Err(ksocial.kernel.AppError.bad_request("link_transaction_invalid", "browser binding mismatch"))
         }
+    } else {
+        return .Err(ksocial.kernel.AppError.bad_request("link_transaction_invalid", "missing browser binding cookie"))
     }
+    let verifier = ksocial.kernel.envelope_decrypt(cfg.master_encryption_key, "oidc:${provider_key}", tx.code_verifier_enc) ?? ""
+    if verifier == "" {
+        return .Err(ksocial.kernel.AppError.internal("could not decrypt PKCE verifier"))
+    }
+    let id_token = match exchange_authorization_code(token_endpoint, client_id, client_secret, code, tx.redirect_uri, verifier) {
+        .Ok(t) => t
+        .Err(_) => return .Err(ksocial.kernel.AppError.bad_request("token_invalid", "provider token exchange failed"))
+    }
+    let hdr_res = try jwt.peek_raw_header_with(id_token)
+    let kid = match hdr_res { .Ok(h) => h.kid ?? "", .Err(_) => "" }
+    let jwk = match resolve_jwk_with_refresh(mut store.jwks_cache, provider_key, jwks_uri, kid, now) {
+        .Ok(k) => k
+        .Err(_) => return .Err(ksocial.kernel.AppError.bad_request("token_invalid", "unable to verify provider key"))
+    }
+    let expected = ExpectedClaims { issuer: issuer.clone(), client_id: client_id.clone(), nonce: tx.nonce.clone(), now, skew_seconds: 60 }
+    let verified = match verify_id_token_with_jwk(id_token, jwk, allowed_algs, expected) {
+        .Ok(v) => v
+        .Err(_) => return .Err(ksocial.kernel.AppError.bad_request("token_invalid", "ID token validation failed"))
+    }
+    link_verified_identity(mut store, mut outbox, cfg, sess, provider_key, tx.organization_id, verified, ip_hash, ua, correlation_id, now)
+}
+
+fn link_verified_identity(
+    mut store: IdentityStore,
+    mut outbox: ksocial.platform.OutboxStore,
+    cfg: ksocial.platform.AppConfig,
+    sess: SessionRecord,
+    provider_key: str,
+    organization_id: str,
+    verified: VerifiedIdentity,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+    now: u64,
+) -> Result<ExternalIdentityRecord, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
     let auth_age = if now >= sess.auth_time { now - sess.auth_time } else { 0 }
     if check_link(verified, store.all_identity_links(), sess.user_id, auth_age) is .Some(err) {
         return match err {
@@ -616,7 +660,7 @@ pub fn complete_link_identity(
         provider_key: provider_key.clone()
         issuer: verified.issuer.clone()
         subject: verified.subject.clone()
-        organization_id: tx.organization_id.clone()
+        organization_id: organization_id.clone()
         email: v_email.clone()
         email_verified: verified.email_verified
         display_name: v_email
@@ -646,6 +690,38 @@ pub fn complete_link_identity(
         enqueue_email(mut outbox, u.id, notice, now)
     }
     .Ok(rec_copy)
+}
+
+/// Direct link helper when `VerifiedIdentity` was already verified by a protocol adapter.
+pub fn complete_link_identity(
+    mut store: IdentityStore,
+    mut outbox: ksocial.platform.OutboxStore,
+    cfg: ksocial.platform.AppConfig,
+    sess: SessionRecord,
+    provider_key: str,
+    verified: VerifiedIdentity,
+    state: str,
+    browser_binding_cookie: Option<str>,
+    ip_hash: str,
+    ua: str,
+    correlation_id: str,
+) -> Result<ExternalIdentityRecord, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let now = ksocial.kernel.now_unix_seconds()
+    let tx_opt = store.consume_transaction(ksocial.kernel.sha256_hex(state), now)
+    if tx_opt is .None {
+        return .Err(ksocial.kernel.AppError.bad_request("link_transaction_invalid", "link transaction is invalid or expired"))
+    }
+    let tx = tx_opt ?? AuthTransaction { id: "", purpose: "", provider_key: "", organization_id: "", user_id: "", state_hash: "", nonce: "", code_verifier_enc: "", redirect_uri: "", return_to: "/", browser_binding_hash: "", created_at: 0, expires_at: 0, consumed_at: 0 }
+    if tx.purpose != "link" || tx.user_id != sess.user_id || tx.provider_key != provider_key {
+        store.append_audit(make_audit("auth.link.failed", "failed", "session_user_mismatch", sess.user_id, "", provider_key, ip_hash, ua, correlation_id, sess.user_id, "", now))
+        return .Err(ksocial.kernel.AppError.forbidden("link_transaction_invalid", "link transaction does not belong to this session"))
+    }
+    if browser_binding_cookie is .Some(bb) {
+        if !ksocial.kernel.ct_eq_str(ksocial.kernel.sha256_hex(bb), tx.browser_binding_hash) {
+            return .Err(ksocial.kernel.AppError.bad_request("link_transaction_invalid", "browser binding mismatch"))
+        }
+    }
+    link_verified_identity(mut store, mut outbox, cfg, sess, provider_key, tx.organization_id, verified, ip_hash, ua, correlation_id, now)
 }
 
 /// Unlink an external identity with last-method & org-policy protection (AUTH-LINK-007 / T-LINK-003).

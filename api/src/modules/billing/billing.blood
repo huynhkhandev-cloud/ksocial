@@ -235,7 +235,57 @@ pub fn BillingStore.get_subscription(s: BillingStore, tenant_id: str) -> Option<
     .None
 }
 
-/// Subscribe or upgrade a tenant to a plan. Paid plans create an open invoice with a unique `KSOC...` payment code;
+fn upper_ascii(s: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(s) {
+        if b >= 97u8 && b <= 122u8 { out.push(b - 32u8) } else { out.push(b) }
+    }
+    std.text.from_utf8(out) ?? s.clone()
+}
+
+fn is_alnum(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Split transfer content into uppercase alphanumeric whole tokens so payment codes
+/// never match as ambiguous substrings of longer words.
+fn extract_upper_tokens(content: str) -> Vec<str> {
+    let up = upper_ascii(content)
+    let bytes = std.bytes.of_str(up)
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() && !is_alnum(bytes[i]) { i = i + 1 }
+        let start = i
+        while i < bytes.len() && is_alnum(bytes[i]) { i = i + 1 }
+        if i > start {
+            tokens.push(up[start..i].clone())
+        }
+    }
+    tokens
+}
+
+/// Generate a high-entropy (80-bit) payment code: `KSOC` + 20 uppercase hex characters from CSPRNG.
+pub fn generate_payment_code(existing: Vec<Invoice>) -> str needs { std.sys.Random } {
+    let attempt: u64 = 0
+    while attempt < 8 {
+        let raw_res = try std.sys.Random.bytes(10)
+        let raw = match raw_res {
+            .Ok(b) => b
+            .Err(_) => return ""
+        }
+        let candidate = "KSOC${upper_ascii(ksocial.kernel.hex(raw))}"
+        let dup = false
+        for inv in existing {
+            if inv.payment_code == candidate { dup = true }
+        }
+        if !dup { return candidate }
+        attempt = attempt + 1
+    }
+    ""
+}
+
+/// Subscribe or upgrade a tenant to a plan. Paid plans create an open invoice with a unique 80-bit `KSOC...` payment code;
 /// the subscription stays `trialing`/`past_due` until a verified SePay webhook settles the invoice (BILLING-FR-001/005).
 pub fn BillingStore.subscribe(
     mut s: BillingStore,
@@ -287,9 +337,10 @@ pub fn BillingStore.subscribe(
         s.subscriptions.push(sub)
         copy
     }
-    let rand_code = ksocial.kernel.hex(std.bytes.of_str(ksocial.kernel.random_urlsafe(4)))
-    let short_code = if rand_code.len() >= 8 { rand_code[0..8].clone() } else { rand_code }
-    let pay_code = "KSOC${short_code}"
+    let pay_code = generate_payment_code(s.invoices)
+    if pay_code == "" {
+        return .Err(ksocial.kernel.AppError.internal("failed to generate unique payment code"))
+    }
     let inv = Invoice {
         id: ksocial.kernel.new_uuid_v7()
         tenant_id: tenant_id.clone()
@@ -363,25 +414,30 @@ pub fn BillingStore.process_sepay_webhook(
         })
         return .Ok("ignored_outbound")
     }
-    // Match invoice by `code` or substring inside `content`
-    let matched_idx: Option<u64> = .None
+    // Match invoice by exact normalized `code` or whole-token match in `content`.
+    // Never accept partial substrings, and route >1 matches to manual reconciliation (`ambiguous_match`).
+    let norm_code = upper_ascii(payload.code.trim())
+    let content_tokens = extract_upper_tokens(payload.content)
+    let matched_indices: Vec<u64> = []
     let i: u64 = 0
     while i < s.invoices.len() {
-        let pcode = s.invoices[i].payment_code.clone()
-        if (payload.code != "" && payload.code == pcode) || payload.content.contains(pcode) {
-            matched_idx = .Some(i)
+        let pcode = upper_ascii(s.invoices[i].payment_code)
+        let exact_code = norm_code != "" && norm_code == pcode
+        let token_match = content_tokens.contains(pcode)
+        if exact_code || token_match {
+            matched_indices.push(i)
         }
         i = i + 1
     }
 
-    if matched_idx is .None {
+    if matched_indices.len() == 0 {
         s.webhook_events.push(WebhookEventRecord {
             id: ksocial.kernel.new_uuid_v7(), external_event_id: payload.id, outcome: "reconciliation", received_at: now
         })
         s.reconciliation_queue.push(ReconciliationItem {
             id: ksocial.kernel.new_uuid_v7()
             sepay_event_id: payload.id
-            payment_code: payload.code.clone()
+            payment_code: norm_code
             expected_amount: 0
             received_amount: payload.transferAmount
             reason: "unknown_code"
@@ -392,7 +448,25 @@ pub fn BillingStore.process_sepay_webhook(
         return .Ok("reconciliation")
     }
 
-    let idx = matched_idx ?? 0
+    if matched_indices.len() > 1 {
+        s.webhook_events.push(WebhookEventRecord {
+            id: ksocial.kernel.new_uuid_v7(), external_event_id: payload.id, outcome: "reconciliation", received_at: now
+        })
+        s.reconciliation_queue.push(ReconciliationItem {
+            id: ksocial.kernel.new_uuid_v7()
+            sepay_event_id: payload.id
+            payment_code: norm_code
+            expected_amount: 0
+            received_amount: payload.transferAmount
+            reason: "ambiguous_match"
+            status: "open"
+            resolution_note: "multiple invoices matched transfer payload"
+            created_at: now
+        })
+        return .Ok("reconciliation")
+    }
+
+    let idx = matched_indices[0]
     if s.invoices[idx].status != "open" {
         s.webhook_events.push(WebhookEventRecord {
             id: ksocial.kernel.new_uuid_v7(), external_event_id: payload.id, outcome: "reconciliation", received_at: now
@@ -579,5 +653,39 @@ test "sepay webhook verifies auth, dedupes by id, activates on exact match, and 
         }
         let r3 = bs.process_sepay_webhook(dup, 125)
         assert (match r3 { .Ok(o) => o == "duplicate", .Err(_) => false })
+    }
+}
+
+test "payment code has 80-bit entropy and ambiguous or substring sepay transfers go to reconciliation" {
+    provide { std.sys.Host } {
+        let bs = BillingStore.new()
+        let s1 = bs.subscribe("t1", "pro", 100)
+        let s2 = bs.subscribe("t2", "pro", 101)
+        let c1 = match s1 { .Ok((_, io)) => if io is .Some(inv) { inv.payment_code } else { "" }, .Err(_) => "" }
+        let c2 = match s2 { .Ok((_, io)) => if io is .Some(inv) { inv.payment_code } else { "" }, .Err(_) => "" }
+        // KSOC + 20 uppercase hex chars = 24 chars (80-bit entropy)
+        assert c1.len() == 24 && c2.len() == 24 && c1 != c2
+
+        // Partial substring embedded in a longer word must NOT match
+        let sub_wh = SePayWebhookPayload {
+            id: 2001, gateway: "VCB", transactionDate: "2026-12-27", accountNumber: "1", subAccount: "",
+            code: "", content: "PREFIX${c1}SUFFIX", transferType: "in", description: "",
+            transferAmount: 499000, accumulated: 499000, referenceCode: "R1"
+        }
+        let r_sub = bs.process_sepay_webhook(sub_wh, 110)
+        assert (match r_sub { .Ok(o) => o == "reconciliation", .Err(_) => false })
+
+        // Content containing BOTH invoice codes must route to ambiguous_match without settling either invoice!
+        let amb_wh = SePayWebhookPayload {
+            id: 2002, gateway: "VCB", transactionDate: "2026-12-27", accountNumber: "1", subAccount: "",
+            code: "", content: "Pay ${c1} and ${c2}", transferType: "in", description: "",
+            transferAmount: 499000, accumulated: 499000, referenceCode: "R2"
+        }
+        let r_amb = bs.process_sepay_webhook(amb_wh, 120)
+        assert (match r_amb { .Ok(o) => o == "reconciliation", .Err(_) => false })
+        let recs = bs.list_reconciliation()
+        assert recs[recs.len() - 1].reason == "ambiguous_match"
+        assert (match bs.get_subscription("t1") { .Some(sub) => sub.status != "active", .None => false })
+        assert (match bs.get_subscription("t2") { .Some(sub) => sub.status != "active", .None => false })
     }
 }

@@ -75,7 +75,7 @@ create table billing.reconciliation_queue (
   payment_code text,
   expected_amount numeric(18,2),
   received_amount numeric(18,2) not null,
-  reason text not null check (reason in ('unknown_code','underpayment','overpayment','invoice_not_open')),
+  reason text not null check (reason in ('unknown_code','underpayment','overpayment','invoice_not_open','ambiguous_match')),
   status text not null default 'open' check (status in ('open','resolved','refunded')),
   resolved_by uuid,
   resolution_note text,

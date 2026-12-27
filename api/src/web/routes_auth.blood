@@ -449,25 +449,11 @@ pub fn route_link_callback(req: http.Request, shared: std.sync.Shared<std.sync.M
             let prov = resolve_global_provider(cfg, s, key)
             return match prov {
                 .Some((pkey, issuer, client_id, client_secret, _auth_ep, token_ep, _sup)) => {
-                    let id_tok_res = ksocial.identity.exchange_authorization_code(token_ep, client_id, client_secret, code, "${cfg.api_public_url}/v1/me/identities/${pkey}/link/callback", "")
-                    match id_tok_res {
-                        .Ok(id_tok) => {
-                            let hdr_res = try jwt.peek_raw_header_with(id_tok)
-                            let kid = match hdr_res { .Ok(h) => h.kid ?? "", .Err(_) => "" }
-                            let jwk_res = ksocial.identity.resolve_jwk_with_refresh(mut s.identity.jwks_cache, pkey, global_jwks_uri(pkey), kid, now)
-                            match jwk_res {
-                                .Ok(jwk) => {
-                                    let exp = ksocial.identity.ExpectedClaims { issuer: issuer.clone(), client_id: client_id.clone(), nonce: "", now, skew_seconds: 60 }
-                                    match ksocial.identity.verify_id_token_with_jwk(id_tok, jwk, ["RS256", "EdDSA"], exp) {
-                                        .Ok(verified) => ksocial.identity.complete_link_identity(mut s.identity, mut s.outbox, cfg, sess, pkey, verified, state, bb, ip_h, ua, cid)
-                                        .Err(_) => Result.Err(ksocial.kernel.AppError.bad_request("token_invalid", "invalid provider ID token"))
-                                    }
-                                }
-                                .Err(_) => Result.Err(ksocial.kernel.AppError.bad_request("token_invalid", "unable to verify provider key"))
-                            }
-                        }
-                        .Err(_) => Result.Err(ksocial.kernel.AppError.bad_request("token_invalid", "provider token exchange failed"))
-                    }
+                    ksocial.identity.complete_link_oidc_callback(
+                        mut s.identity, mut s.outbox, cfg, sess, pkey, issuer, client_id, client_secret,
+                        token_ep, global_jwks_uri(pkey), ["RS256", "EdDSA"],
+                        code, state, bb, ip_h, ua, cid,
+                    )
                 }
                 .None => Result.Err(ksocial.kernel.AppError.not_found("provider_disabled", "provider is not available"))
             }
