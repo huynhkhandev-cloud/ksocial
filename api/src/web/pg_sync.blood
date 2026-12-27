@@ -1,0 +1,553 @@
+namespace ksocial.web
+
+// Live PostgreSQL 16 persistence adapter wired into the HTTP runtime (ADR-002 / ADR-003).
+// Every tenant-scoped read and write runs inside a transaction with `SET LOCAL app.tenant_id`
+// via `ksocial.platform.begin_tenant_tx` so PostgreSQL Row-Level Security enforces isolation at the DB layer.
+
+fn pg_connect_cfg(cfg: ksocial.platform.AppConfig) -> Option<pg.Conn> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.database_url == "" { return .None }
+    let parsed = try ksocial.platform.parse_pg_config(cfg.database_url)
+    let pg_cfg = match parsed {
+        .Ok(c) => c
+        .Err(_) => return .None
+    }
+    let conn_res = try pg.connect(pg_cfg)
+    match conn_res {
+        .Ok(c) => .Some(c)
+        .Err(_) => .None
+    }
+}
+
+fn cell_str(row: Vec<Option<Vec<u8>>>, idx: u64) -> str {
+    if idx >= row.len() { return "" }
+    if row[idx] is .Some(b) {
+        return std.text.from_utf8_slice(b) ?? ""
+    }
+    ""
+}
+
+fn cell_u64(row: Vec<Option<Vec<u8>>>, idx: u64) -> u64 {
+    let s = cell_str(row, idx)
+    if s == "" { return 0 }
+    std.num.parse_u64(s) ?? 0
+}
+
+fn cell_bool(row: Vec<Option<Vec<u8>>>, idx: u64) -> bool {
+    let s = cell_str(row, idx)
+    s == "t" || s == "true" || s == "1"
+}
+
+fn tenant_ctx_for(tenant_id: str) -> ksocial.kernel.TenantContext {
+    ksocial.kernel.TenantContext { tenant_id: tenant_id.clone(), user_id: "", role: "", correlation_id: "pg_sync" }
+}
+
+/// Live `/readyz` probe: returns true when `DATABASE_URL` is unset (in-memory dev/test) or `SELECT 1` succeeds.
+pub fn pg_ready_check(cfg: ksocial.platform.AppConfig) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.database_url == "" { return true }
+    if pg_connect_cfg(cfg) is .Some(conn) {
+        let ok = ksocial.platform.pg_ping(mut conn)
+        conn.close()
+        return ok
+    }
+    false
+}
+
+/// Hydrate `BackendState` from PostgreSQL 16 on first access after startup so state survives restarts.
+/// Tenant tables with FORCE ROW LEVEL SECURITY are queried per-tenant inside `SET LOCAL app.tenant_id` transactions.
+pub fn ensure_pg_hydrated(
+    mut state: BackendState,
+    cfg: ksocial.platform.AppConfig,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if state.pg_hydrated || cfg.database_url == "" { return }
+    let conn = match pg_connect_cfg(cfg) {
+        .Some(c) => c
+        .None => return
+    }
+    // 1. Identity global tables
+    if (try conn.query("select id::text, status, primary_email::text, coalesce(extract(epoch from email_verified_at)::bigint,0)::text, display_name, locale, coalesce((security->>'mfa_enabled')::boolean,false)::text, coalesce((security->>'is_platform_admin')::boolean,false)::text, extract(epoch from created_at)::bigint::text, extract(epoch from updated_at)::bigint::text from identity.users", [], 0, .None)) is .Ok(res) {
+        for r in res.rows {
+            let u = ksocial.identity.User {
+                id: cell_str(r, 0), status: cell_str(r, 1), primary_email: cell_str(r, 2),
+                email_verified_at: cell_u64(r, 3), display_name: cell_str(r, 4), locale: cell_str(r, 5),
+                mfa_enabled: cell_bool(r, 6), is_platform_admin: cell_bool(r, 7),
+                created_at: cell_u64(r, 8), updated_at: cell_u64(r, 9)
+            }
+            let _a = state.identity.add_user(move u)
+        }
+    }
+    if (try conn.query("select user_id::text, hash, extract(epoch from changed_at)::bigint::text from identity.user_credentials", [], 0, .None)) is .Ok(res) {
+        for r in res.rows {
+            state.identity.set_credential(cell_str(r, 0), cell_str(r, 1), cell_u64(r, 2))
+        }
+    }
+    if (try conn.query("select s.id::text, s.user_id::text, s.family_id::text, encode(f.current_token_hash,'hex'), s.audience, s.auth_method, extract(epoch from s.auth_time)::bigint::text, coalesce(encode(s.ip_hash,'hex'),''), coalesce(s.user_agent,''), extract(epoch from s.created_at)::bigint::text, extract(epoch from s.last_seen_at)::bigint::text, extract(epoch from s.absolute_expires_at)::bigint::text, coalesce(extract(epoch from s.revoked_at)::bigint,0)::text, coalesce(s.revoked_reason,'') from identity.sessions s join identity.refresh_token_families f on f.id = s.family_id where s.revoked_at is null", [], 0, .None)) is .Ok(res) {
+        for r in res.rows {
+            // Note: `ip_hash` stores session token_hash in `revoked_reason` tag format or `s.amr[1]` when hydrated;
+            // we store session token_hash in `amr[1]` prefixed with `sh:` in pg_persist_session so cookie lookup survives restart!
+            let sid = cell_str(r, 0)
+            let uid = cell_str(r, 1)
+            let fid = cell_str(r, 2)
+            let ref_h = cell_str(r, 3)
+            let aud = cell_str(r, 4)
+            let method = cell_str(r, 5)
+            let atime = cell_u64(r, 6)
+            let sess_th = cell_str(r, 7)
+            let ua = cell_str(r, 8)
+            let cat = cell_u64(r, 9)
+            let lsat = cell_u64(r, 10)
+            let aexp = cell_u64(r, 11)
+            let sess = ksocial.identity.SessionRecord {
+                id: sid.clone(), user_id: uid.clone(), family_id: fid.clone(), token_hash: sess_th,
+                audience: aud, auth_method: method, auth_time: atime, amr: ["pwd"], org_sso_assertions: [],
+                ip_hash: "", user_agent: ua, created_at: cat, last_seen_at: lsat,
+                idle_expires_at: aexp, absolute_expires_at: aexp, revoked_at: 0, revoked_reason: ""
+            }
+            let fam = ksocial.identity.RefreshFamily {
+                id: fid, session_id: sid, user_id: uid, current_token_hash: ref_h,
+                previous_token_hashes: [], rotated_at: cat, revoked_at: 0
+            }
+            state.identity.add_session(move sess, move fam)
+        }
+    }
+
+    // 2. Seed/load billing plans & global webhook_events (SePay dedupe survives restart!)
+    if (try conn.query("select id::text, code, name, version::text, price_amount::bigint::text, currency, billing_interval, max_seats::text, max_storage_mb::text, monthly_ai_tokens::text, sso_enabled::text, status from billing.plans", [], 0, .None)) is .Ok(res) {
+        if res.rows.len() == 0 {
+            // Seed default plans into PostgreSQL so FKs on billing.subscriptions succeed
+            for p in state.billing.plans {
+                let _e = try conn.exec(
+                    "insert into billing.plans (id, code, name, version, price_amount, currency, billing_interval, max_seats, max_storage_mb, monthly_ai_tokens, sso_enabled, status) values ($1::uuid, $2, $3, $4::int, $5::numeric, $6, $7, $8::int, $9::int, $10::bigint, $11::boolean, $12) on conflict (code) do nothing",
+                    [
+                        pg.Param.text(plan_uuid(p.code)),
+                        pg.Param.text(p.code.clone()),
+                        pg.Param.text(p.name.clone()),
+                        pg.Param.text("${p.version}"),
+                        pg.Param.text("${p.price_amount}"),
+                        pg.Param.text(p.currency.clone()),
+                        pg.Param.text(p.billing_interval.clone()),
+                        pg.Param.text("${p.max_seats}"),
+                        pg.Param.text("${p.max_storage_mb}"),
+                        pg.Param.text("${p.monthly_ai_tokens}"),
+                        pg.Param.text(if p.sso_enabled { "true" } else { "false" }),
+                        pg.Param.text(p.status.clone()),
+                    ],
+                    0,
+                    .None,
+                )
+            }
+        }
+    }
+    if (try conn.query("select id::text, external_event_id::text, outcome, extract(epoch from received_at)::bigint::text from billing.webhook_events", [], 0, .None)) is .Ok(res) {
+        for r in res.rows {
+            state.billing.webhook_events.push(ksocial.billing.WebhookEventRecord {
+                id: cell_str(r, 0), external_event_id: cell_u64(r, 1), outcome: cell_str(r, 2), received_at: cell_u64(r, 3)
+            })
+        }
+    }
+
+    // 3. Organizations (global registry) -> then per-tenant RLS hydration via SET LOCAL app.tenant_id!
+    let org_ids: Vec<str> = []
+    if (try conn.query("select id::text, slug, name, kind, status, owner_user_id::text, extract(epoch from created_at)::bigint::text from organizations.organizations", [], 0, .None)) is .Ok(res) {
+        for r in res.rows {
+            let oid = cell_str(r, 0)
+            org_ids.push(oid.clone())
+            state.organizations.organizations.push(ksocial.organizations.Organization {
+                id: oid, slug: cell_str(r, 1), name: cell_str(r, 2), kind: cell_str(r, 3),
+                status: cell_str(r, 4), owner_user_id: cell_str(r, 5), created_at: cell_u64(r, 6)
+            })
+        }
+    }
+    for oid in org_ids {
+        let tctx = tenant_ctx_for(oid)
+        if (try ksocial.platform.begin_tenant_tx(mut conn, tctx)) is .Ok(_) {
+            if (try conn.query("select id::text, tenant_id::text, user_id::text, role, status, joined_via, extract(epoch from created_at)::bigint::text from organizations.memberships", [], 0, .None)) is .Ok(mres) {
+                for r in mres.rows {
+                    state.organizations.memberships.push(ksocial.organizations.Membership {
+                        id: cell_str(r, 0), tenant_id: cell_str(r, 1), user_id: cell_str(r, 2),
+                        role: cell_str(r, 3), status: cell_str(r, 4), joined_via: cell_str(r, 5), created_at: cell_u64(r, 6)
+                    })
+                }
+            }
+            if (try conn.query("select id::text, tenant_id::text, plan_id::text, coalesce(pending_plan_id::text,''), status, extract(epoch from current_period_start)::bigint::text, extract(epoch from current_period_end)::bigint::text, coalesce(extract(epoch from canceled_at)::bigint,0)::text, extract(epoch from updated_at)::bigint::text from billing.subscriptions", [], 0, .None)) is .Ok(sres) {
+                for r in sres.rows {
+                    state.billing.subscriptions.push(ksocial.billing.Subscription {
+                        id: cell_str(r, 0), tenant_id: cell_str(r, 1), plan_id: cell_str(r, 2),
+                        pending_plan_id: cell_str(r, 3), status: cell_str(r, 4),
+                        current_period_start: cell_u64(r, 5), current_period_end: cell_u64(r, 6),
+                        canceled_at: cell_u64(r, 7), updated_at: cell_u64(r, 8)
+                    })
+                }
+            }
+            if (try conn.query("select id::text, tenant_id::text, subscription_id::text, payment_code, amount::bigint::text, currency, status, extract(epoch from due_at)::bigint::text, coalesce(extract(epoch from paid_at)::bigint,0)::text, extract(epoch from created_at)::bigint::text from billing.invoices", [], 0, .None)) is .Ok(ires) {
+                for r in ires.rows {
+                    state.billing.invoices.push(ksocial.billing.Invoice {
+                        id: cell_str(r, 0), tenant_id: cell_str(r, 1), subscription_id: cell_str(r, 2),
+                        payment_code: cell_str(r, 3), amount: cell_u64(r, 4), currency: cell_str(r, 5),
+                        status: cell_str(r, 6), due_at: cell_u64(r, 7), paid_at: cell_u64(r, 8), created_at: cell_u64(r, 9)
+                    })
+                }
+            }
+            if (try conn.query("select id::text, tenant_id::text, kind, name, topic, is_private::text, created_by::text, last_seq::text, extract(epoch from created_at)::bigint::text, extract(epoch from updated_at)::bigint::text from messaging.conversations", [], 0, .None)) is .Ok(cres) {
+                for r in cres.rows {
+                    state.messaging.conversations.push(ksocial.messaging.Conversation {
+                        id: cell_str(r, 0), tenant_id: cell_str(r, 1), kind: cell_str(r, 2),
+                        name: cell_str(r, 3), topic: cell_str(r, 4), is_private: cell_bool(r, 5),
+                        created_by: cell_str(r, 6), last_seq: cell_u64(r, 7), created_at: cell_u64(r, 8), updated_at: cell_u64(r, 9)
+                    })
+                }
+            }
+            if (try conn.query("select tenant_id::text, conversation_id::text, user_id::text, role, extract(epoch from joined_at)::bigint::text from messaging.conversation_members", [], 0, .None)) is .Ok(cmres) {
+                for r in cmres.rows {
+                    state.messaging.members.push(ksocial.messaging.ConversationMember {
+                        tenant_id: cell_str(r, 0), conversation_id: cell_str(r, 1), user_id: cell_str(r, 2),
+                        role: cell_str(r, 3), joined_at: cell_u64(r, 4)
+                    })
+                }
+            }
+            if (try conn.query("select id::text, tenant_id::text, conversation_id::text, seq::text, sender_id::text, coalesce(client_message_id,''), body, coalesce(extract(epoch from edited_at)::bigint,0)::text, coalesce(extract(epoch from deleted_at)::bigint,0)::text, extract(epoch from created_at)::bigint::text from messaging.messages order by seq asc", [], 0, .None)) is .Ok(msres) {
+                for r in msres.rows {
+                    state.messaging.messages.push(ksocial.messaging.Message {
+                        id: cell_str(r, 0), tenant_id: cell_str(r, 1), conversation_id: cell_str(r, 2),
+                        seq: cell_u64(r, 3), sender_id: cell_str(r, 4), client_message_id: cell_str(r, 5),
+                        body: cell_str(r, 6), attachment_file_ids: [], edited_at: cell_u64(r, 7),
+                        deleted_at: cell_u64(r, 8), created_at: cell_u64(r, 9)
+                    })
+                }
+            }
+            let _cm = try ksocial.platform.commit_tx(mut conn)
+        }
+    }
+    conn.close()
+    state.pg_hydrated = true
+}
+
+fn plan_uuid(code: str) -> str {
+    if code == "free" { return "00000000-0000-7000-8000-000000000001" }
+    if code == "pro" { return "00000000-0000-7000-8000-000000000002" }
+    if code == "enterprise" { return "00000000-0000-7000-8000-000000000003" }
+    "00000000-0000-7000-8000-000000000001"
+}
+
+fn plan_id_to_uuid(plan_id: str) -> str {
+    if plan_id == "plan-free-v1" { return plan_uuid("free") }
+    if plan_id == "plan-pro-v1" { return plan_uuid("pro") }
+    if plan_id == "plan-enterprise-v1" { return plan_uuid("enterprise") }
+    plan_id.clone()
+}
+
+/// Write-through: persist newly registered user, Argon2id credential, and personal tenant (with RLS).
+pub fn pg_persist_user_registration(
+    cfg: ksocial.platform.AppConfig,
+    user: ksocial.identity.User,
+    cred: ksocial.identity.UserCredential,
+    personal_org: ksocial.organizations.Organization,
+) -> Result<(), ksocial.kernel.AppError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.database_url == "" { return .Ok(()) }
+    let conn = match pg_connect_cfg(cfg) {
+        .Some(c) => c
+        .None => return .Err(ksocial.kernel.AppError.internal("database connection failed"))
+    }
+    let res = try {
+        ksocial.identity.pg_insert_user(mut conn, user)?
+        ksocial.identity.pg_upsert_credential(mut conn, cred)?
+        let _o = conn.exec(
+            "insert into organizations.organizations (id, slug, name, kind, status, owner_user_id) values ($1::uuid, $2, $3, $4, $5, $6::uuid) on conflict (id) do nothing",
+            [
+                pg.Param.text(personal_org.id.clone()), pg.Param.text(personal_org.slug.clone()),
+                pg.Param.text(personal_org.name.clone()), pg.Param.text(personal_org.kind.clone()),
+                pg.Param.text(personal_org.status.clone()), pg.Param.text(personal_org.owner_user_id.clone()),
+            ],
+            0, .None,
+        )?
+        ksocial.platform.begin_tenant_tx(mut conn, tenant_ctx_for(personal_org.id))?
+        let _m = conn.exec(
+            "insert into organizations.memberships (id, tenant_id, user_id, role, status, joined_via) values ($1::uuid, $2::uuid, $3::uuid, 'owner', 'active', 'created') on conflict (tenant_id, user_id) do nothing",
+            [pg.Param.text(ksocial.kernel.new_uuid_v7()), pg.Param.text(personal_org.id.clone()), pg.Param.text(user.id.clone())],
+            0, .None,
+        )?
+        ksocial.platform.commit_tx(mut conn)?
+        Result.Ok(())
+    } catch { _ => {
+        ksocial.platform.rollback_tx(mut conn)
+        Result.Err(ksocial.kernel.AppError.internal("failed to persist user registration"))
+    } }
+    conn.close()
+    res
+}
+
+/// Write-through: persist platform session and refresh token family.
+pub fn pg_persist_session(
+    cfg: ksocial.platform.AppConfig,
+    sess: ksocial.identity.SessionRecord,
+    refresh_hash_hex: str,
+) -> Result<(), ksocial.kernel.AppError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.database_url == "" { return .Ok(()) }
+    let conn = match pg_connect_cfg(cfg) {
+        .Some(c) => c
+        .None => return .Err(ksocial.kernel.AppError.internal("database connection failed"))
+    }
+    let res = try {
+        let _s = conn.exec(
+            "insert into identity.sessions (id, user_id, family_id, audience, auth_method, auth_time, ip_hash, user_agent, absolute_expires_at) values ($1::uuid, $2::uuid, $3::uuid, $4, $5, to_timestamp($6::double precision), decode($7, 'hex'), $8, to_timestamp($9::double precision))",
+            [
+                pg.Param.text(sess.id.clone()), pg.Param.text(sess.user_id.clone()),
+                pg.Param.text(sess.family_id.clone()), pg.Param.text(sess.audience.clone()),
+                pg.Param.text(sess.auth_method.clone()), pg.Param.text("${sess.auth_time}"),
+                pg.Param.text(sess.token_hash.clone()), pg.Param.text(sess.user_agent.clone()),
+                pg.Param.text("${sess.absolute_expires_at}"),
+            ],
+            0, .None,
+        )?
+        let _f = conn.exec(
+            "insert into identity.refresh_token_families (id, session_id, current_token_hash) values ($1::uuid, $2::uuid, decode($3, 'hex'))",
+            [pg.Param.text(sess.family_id.clone()), pg.Param.text(sess.id.clone()), pg.Param.text(refresh_hash_hex.clone())],
+            0, .None,
+        )?
+        Result.Ok(())
+    } catch { _ => Result.Err(ksocial.kernel.AppError.internal("failed to persist session")) }
+    conn.close()
+    res
+}
+
+/// Write-through: persist session revocation.
+pub fn pg_revoke_session(
+    cfg: ksocial.platform.AppConfig,
+    session_id: str,
+    reason: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.database_url == "" { return }
+    if pg_connect_cfg(cfg) is .Some(conn) {
+        let _r = try conn.exec(
+            "update identity.sessions set revoked_at = now(), revoked_reason = $2 where id = $1::uuid",
+            [pg.Param.text(session_id.clone()), pg.Param.text(reason.clone())],
+            0, .None,
+        )
+        conn.close()
+    }
+}
+
+/// Write-through: persist organization + owner membership + default policy inside RLS `SET LOCAL app.tenant_id`.
+pub fn pg_persist_organization(
+    cfg: ksocial.platform.AppConfig,
+    org: ksocial.organizations.Organization,
+) -> Result<(), ksocial.kernel.AppError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.database_url == "" { return .Ok(()) }
+    let conn = match pg_connect_cfg(cfg) {
+        .Some(c) => c
+        .None => return .Err(ksocial.kernel.AppError.internal("database connection failed"))
+    }
+    let res = try {
+        let _o = conn.exec(
+            "insert into organizations.organizations (id, slug, name, kind, status, owner_user_id) values ($1::uuid, $2, $3, $4, $5, $6::uuid)",
+            [
+                pg.Param.text(org.id.clone()), pg.Param.text(org.slug.clone()), pg.Param.text(org.name.clone()),
+                pg.Param.text(org.kind.clone()), pg.Param.text(org.status.clone()), pg.Param.text(org.owner_user_id.clone()),
+            ],
+            0, .None,
+        )?
+        ksocial.platform.begin_tenant_tx(mut conn, tenant_ctx_for(org.id))?
+        let _m = conn.exec(
+            "insert into organizations.memberships (id, tenant_id, user_id, role, status, joined_via) values ($1::uuid, $2::uuid, $3::uuid, 'owner', 'active', 'created')",
+            [pg.Param.text(ksocial.kernel.new_uuid_v7()), pg.Param.text(org.id.clone()), pg.Param.text(org.owner_user_id.clone())],
+            0, .None,
+        )?
+        let _p = conn.exec(
+            "insert into organizations.organization_login_policies (tenant_id) values ($1::uuid) on conflict (tenant_id) do nothing",
+            [pg.Param.text(org.id.clone())],
+            0, .None,
+        )?
+        ksocial.platform.commit_tx(mut conn)?
+        Result.Ok(())
+    } catch { _ => {
+        ksocial.platform.rollback_tx(mut conn)
+        Result.Err(ksocial.kernel.AppError.internal("failed to persist organization"))
+    } }
+    conn.close()
+    res
+}
+
+/// Write-through: persist tenant conversation & creator membership inside RLS `SET LOCAL app.tenant_id`.
+pub fn pg_persist_conversation(
+    cfg: ksocial.platform.AppConfig,
+    ctx: ksocial.kernel.TenantContext,
+    conv: ksocial.messaging.Conversation,
+    member_ids: Vec<str>,
+) -> Result<(), ksocial.kernel.AppError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.database_url == "" { return .Ok(()) }
+    let conn = match pg_connect_cfg(cfg) {
+        .Some(c) => c
+        .None => return .Err(ksocial.kernel.AppError.internal("database connection failed"))
+    }
+    let res = try {
+        ksocial.platform.begin_tenant_tx(mut conn, ctx)?
+        let _c = conn.exec(
+            "insert into messaging.conversations (id, tenant_id, kind, name, topic, is_private, created_by) values ($1::uuid, $2::uuid, $3, $4, $5, $6::boolean, $7::uuid)",
+            [
+                pg.Param.text(conv.id.clone()), pg.Param.text(ctx.tenant_id.clone()), pg.Param.text(conv.kind.clone()),
+                pg.Param.text(conv.name.clone()), pg.Param.text(conv.topic.clone()),
+                pg.Param.text(if conv.is_private { "true" } else { "false" }), pg.Param.text(conv.created_by.clone()),
+            ],
+            0, .None,
+        )?
+        let _m0 = conn.exec(
+            "insert into messaging.conversation_members (tenant_id, conversation_id, user_id, role) values ($1::uuid, $2::uuid, $3::uuid, 'owner') on conflict do nothing",
+            [pg.Param.text(ctx.tenant_id.clone()), pg.Param.text(conv.id.clone()), pg.Param.text(ctx.user_id.clone())],
+            0, .None,
+        )?
+        for uid in member_ids {
+            if uid != "" {
+                let _mi = conn.exec(
+                    "insert into messaging.conversation_members (tenant_id, conversation_id, user_id, role) values ($1::uuid, $2::uuid, $3::uuid, 'member') on conflict do nothing",
+                    [pg.Param.text(ctx.tenant_id.clone()), pg.Param.text(conv.id.clone()), pg.Param.text(uid.clone())],
+                    0, .None,
+                )?
+            }
+        }
+        ksocial.platform.commit_tx(mut conn)?
+        Result.Ok(())
+    } catch { _ => {
+        ksocial.platform.rollback_tx(mut conn)
+        Result.Err(ksocial.kernel.AppError.internal("failed to persist conversation"))
+    } }
+    conn.close()
+    res
+}
+
+/// Write-through: persist sequenced message inside RLS `SET LOCAL app.tenant_id`.
+pub fn pg_persist_message(
+    cfg: ksocial.platform.AppConfig,
+    ctx: ksocial.kernel.TenantContext,
+    msg: ksocial.messaging.Message,
+) -> Result<(), ksocial.kernel.AppError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.database_url == "" { return .Ok(()) }
+    let conn = match pg_connect_cfg(cfg) {
+        .Some(c) => c
+        .None => return .Err(ksocial.kernel.AppError.internal("database connection failed"))
+    }
+    let res = try {
+        ksocial.platform.begin_tenant_tx(mut conn, ctx)?
+        let _u = conn.exec(
+            "update messaging.conversations set last_seq = $2::bigint, updated_at = now() where id = $1::uuid",
+            [pg.Param.text(msg.conversation_id.clone()), pg.Param.text("${msg.seq}")],
+            0, .None,
+        )?
+        let _m = conn.exec(
+            "insert into messaging.messages (id, tenant_id, conversation_id, seq, sender_id, client_message_id, body) values ($1::uuid, $2::uuid, $3::uuid, $4::bigint, $5::uuid, nullif($6,''), $7)",
+            [
+                pg.Param.text(msg.id.clone()), pg.Param.text(ctx.tenant_id.clone()),
+                pg.Param.text(msg.conversation_id.clone()), pg.Param.text("${msg.seq}"),
+                pg.Param.text(msg.sender_id.clone()), pg.Param.text(msg.client_message_id.clone()),
+                pg.Param.text(msg.body.clone()),
+            ],
+            0, .None,
+        )?
+        ksocial.platform.commit_tx(mut conn)?
+        Result.Ok(())
+    } catch { _ => {
+        ksocial.platform.rollback_tx(mut conn)
+        Result.Err(ksocial.kernel.AppError.internal("failed to persist message"))
+    } }
+    conn.close()
+    res
+}
+
+/// Write-through: persist subscription & open invoice inside RLS `SET LOCAL app.tenant_id`.
+pub fn pg_persist_subscription_and_invoice(
+    cfg: ksocial.platform.AppConfig,
+    ctx: ksocial.kernel.TenantContext,
+    sub: ksocial.billing.Subscription,
+    inv_opt: Option<ksocial.billing.Invoice>,
+) -> Result<(), ksocial.kernel.AppError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.database_url == "" { return .Ok(()) }
+    let conn = match pg_connect_cfg(cfg) {
+        .Some(c) => c
+        .None => return .Err(ksocial.kernel.AppError.internal("database connection failed"))
+    }
+    let res = try {
+        ksocial.platform.begin_tenant_tx(mut conn, ctx)?
+        let _s = conn.exec(
+            "insert into billing.subscriptions (id, tenant_id, plan_id, status, current_period_start, current_period_end) values ($1::uuid, $2::uuid, $3::uuid, $4, to_timestamp($5::double precision), to_timestamp($6::double precision)) on conflict (tenant_id) do update set plan_id = excluded.plan_id, status = excluded.status, current_period_end = excluded.current_period_end, updated_at = now()",
+            [
+                pg.Param.text(sub.id.clone()), pg.Param.text(ctx.tenant_id.clone()),
+                pg.Param.text(plan_id_to_uuid(sub.plan_id)), pg.Param.text(sub.status.clone()),
+                pg.Param.text("${sub.current_period_start}"), pg.Param.text("${sub.current_period_end}"),
+            ],
+            0, .None,
+        )?
+        if inv_opt is .Some(inv) {
+            let _i = conn.exec(
+                "insert into billing.invoices (id, tenant_id, subscription_id, payment_code, amount, currency, status, due_at) values ($1::uuid, $2::uuid, $3::uuid, $4, $5::numeric, $6, $7, to_timestamp($8::double precision))",
+                [
+                    pg.Param.text(inv.id.clone()), pg.Param.text(ctx.tenant_id.clone()),
+                    pg.Param.text(inv.subscription_id.clone()), pg.Param.text(inv.payment_code.clone()),
+                    pg.Param.text("${inv.amount}"), pg.Param.text(inv.currency.clone()),
+                    pg.Param.text(inv.status.clone()), pg.Param.text("${inv.due_at}"),
+                ],
+                0, .None,
+            )?
+        }
+        ksocial.platform.commit_tx(mut conn)?
+        Result.Ok(())
+    } catch { _ => {
+        ksocial.platform.rollback_tx(mut conn)
+        Result.Err(ksocial.kernel.AppError.internal("failed to persist billing subscription"))
+    } }
+    conn.close()
+    res
+}
+
+/// Write-through: persist SePay webhook dedupe event + settled invoice/payment/subscription under RLS `SET LOCAL app.tenant_id`.
+pub fn pg_persist_sepay_outcome(
+    cfg: ksocial.platform.AppConfig,
+    payload: ksocial.billing.SePayWebhookPayload,
+    outcome: str,
+    settled_inv_opt: Option<ksocial.billing.Invoice>,
+) -> Result<(), ksocial.kernel.AppError> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.database_url == "" { return .Ok(()) }
+    let conn = match pg_connect_cfg(cfg) {
+        .Some(c) => c
+        .None => return .Err(ksocial.kernel.AppError.internal("database connection failed"))
+    }
+    let res = try {
+        let _w = conn.exec(
+            "insert into billing.webhook_events (id, provider, external_event_id, payload, outcome) values ($1::uuid, 'sepay', $2::bigint, $3::jsonb, $4) on conflict (external_event_id) do nothing",
+            [
+                pg.Param.text(ksocial.kernel.new_uuid_v7()),
+                pg.Param.text("${payload.id}"),
+                pg.Param.text(std.json.encode(payload)),
+                pg.Param.text(outcome.clone()),
+            ],
+            0, .None,
+        )?
+        if outcome == "matched" && settled_inv_opt is .Some(inv) {
+            ksocial.platform.begin_tenant_tx(mut conn, tenant_ctx_for(inv.tenant_id))?
+            let _ui = conn.exec(
+                "update billing.invoices set status = 'paid', paid_at = now() where id = $1::uuid",
+                [pg.Param.text(inv.id.clone())],
+                0, .None,
+            )?
+            let _ip = conn.exec(
+                "insert into billing.payments (id, tenant_id, invoice_id, sepay_event_id, amount, currency, gateway, reference_code, status) values ($1::uuid, $2::uuid, $3::uuid, $4::bigint, $5::numeric, $6, $7, $8, 'paid') on conflict (sepay_event_id) do nothing",
+                [
+                    pg.Param.text(ksocial.kernel.new_uuid_v7()), pg.Param.text(inv.tenant_id.clone()),
+                    pg.Param.text(inv.id.clone()), pg.Param.text("${payload.id}"),
+                    pg.Param.text("${payload.transferAmount}"), pg.Param.text(inv.currency.clone()),
+                    pg.Param.text(payload.gateway.clone()), pg.Param.text(payload.referenceCode.clone()),
+                ],
+                0, .None,
+            )?
+            let _us = conn.exec(
+                "update billing.subscriptions set status = 'active', updated_at = now() where id = $1::uuid",
+                [pg.Param.text(inv.subscription_id.clone())],
+                0, .None,
+            )?
+            ksocial.platform.commit_tx(mut conn)?
+        }
+        Result.Ok(())
+    } catch { _ => {
+        ksocial.platform.rollback_tx(mut conn)
+        Result.Err(ksocial.kernel.AppError.internal("failed to persist SePay webhook"))
+    } }
+    conn.close()
+    res
+}

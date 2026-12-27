@@ -21,6 +21,7 @@ pub struct BackendState {
     rate_limiter: ksocial.platform.RateLimiter
     idempotency: ksocial.platform.IdempotencyStore
     disabled_global_providers: Vec<str>
+    pg_hydrated: bool
 }
 
 pub fn BackendState.empty() -> BackendState {
@@ -43,6 +44,7 @@ pub fn BackendState.empty() -> BackendState {
         rate_limiter: ksocial.platform.RateLimiter.new()
         idempotency: ksocial.platform.IdempotencyStore.new()
         disabled_global_providers: []
+        pg_hydrated: false
     }
 }
 

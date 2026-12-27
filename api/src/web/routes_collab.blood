@@ -2,7 +2,7 @@ namespace ksocial.web
 
 // ---- Messaging Routes ----
 
-pub fn route_create_conversation(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn route_create_conversation(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
     let cfg = ksocial.platform.load_config()
     let org_id = req.param(0) ?? ""
     let body = match (try req.json<CreateConversationRequest>()) {
@@ -13,7 +13,9 @@ pub fn route_create_conversation(mut req: http.Request, shared: std.sync.Shared<
     let res = std.sync.Shared.with_mutex(shared, { mut s =>
         try {
             let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
-            Result.Ok(s.messaging.create_conversation(ctx, body.kind, body.name, body.topic, body.is_private, body.member_ids, now)?)
+            let conv = s.messaging.create_conversation(ctx, body.kind, body.name, body.topic, body.is_private, body.member_ids, now)?
+            pg_persist_conversation(cfg, ctx, conv, body.member_ids)?
+            Result.Ok(conv)
         } catch { e => Result.Err(e) }
     })
     match res { .Ok(c) => ok_json(201, c, cid), .Err(e) => err_resp(e, cid) }
@@ -65,7 +67,7 @@ pub fn route_remove_conv_member(req: http.Request, shared: std.sync.Shared<std.s
     match res { .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid), .Err(e) => err_resp(e, cid) }
 }
 
-pub fn route_send_message(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn route_send_message(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
     let cfg = ksocial.platform.load_config()
     let org_id = req.param(0) ?? ""
     let conv_id = req.param(1) ?? ""
@@ -78,6 +80,7 @@ pub fn route_send_message(mut req: http.Request, shared: std.sync.Shared<std.syn
         try {
             let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
             let msg = s.messaging.send_message(ctx, conv_id, body.client_message_id, body.body, body.attachment_file_ids, now)?
+            pg_persist_message(cfg, ctx, msg)?
             let _seq = s.realtime.publish(ctx.tenant_id, conv_id, "message.created", std.json.encode(msg), now)
             Result.Ok(msg)
         } catch { e => Result.Err(e) }

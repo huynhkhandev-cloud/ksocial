@@ -76,7 +76,7 @@ pub fn route_discover(mut req: http.Request, shared: std.sync.Shared<std.sync.Mu
 }
 
 /// POST /v1/auth/register (UC-AUTH-001, neutral 202 response)
-pub fn route_register(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn route_register(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
     let cfg = ksocial.platform.load_config()
     let parsed = try req.json<RegisterRequest>()
     let body = match parsed {
@@ -93,7 +93,14 @@ pub fn route_register(mut req: http.Request, shared: std.sync.Shared<std.sync.Mu
         let reg = ksocial.identity.register_with_password(mut s.identity, mut s.outbox, cfg, body.email, body.password, body.display_name, ip_h, ua, cid)
         if reg is .Ok(outcome) {
             if outcome.created_user_id is .Some(uid) {
-                let _pt = s.organizations.ensure_personal_tenant(uid, body.display_name, now)
+                let pt = s.organizations.ensure_personal_tenant(uid, body.display_name, now)
+                if s.identity.find_user_by_id(uid) is .Some(u) {
+                    if s.identity.find_credential(uid) is .Some(c) {
+                        if pg_persist_user_registration(cfg, u, c, pt) is .Err(pe) {
+                            return Result.Err(pe)
+                        }
+                    }
+                }
             }
         }
         reg
@@ -123,7 +130,7 @@ pub fn route_verify_email(mut req: http.Request, shared: std.sync.Shared<std.syn
 }
 
 /// POST /v1/auth/login (and POST /console/v1/auth/login with `audience="console"`)
-pub fn route_login(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, audience: str, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn route_login(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, audience: str, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
     let cfg = ksocial.platform.load_config()
     let parsed = try req.json<LoginRequest>()
     let body = match parsed {
@@ -137,6 +144,10 @@ pub fn route_login(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex
     })
     match res {
         .Ok(issued) => {
+            let ref_hash = ksocial.kernel.sha256_hex(issued.refresh_token)
+            if pg_persist_session(cfg, issued.session, ref_hash) is .Err(pe) {
+                return err_resp(pe, cid)
+            }
             let cookie = if audience == "console" {
                 console_session_cookie(issued.session_token, ksocial.identity.CONSOLE_IDLE_SECONDS)
             } else {
@@ -151,17 +162,22 @@ pub fn route_login(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex
 }
 
 /// POST /v1/auth/logout
-pub fn route_logout(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn route_logout(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
     let cfg = ksocial.platform.load_config()
     let now = ksocial.kernel.now_unix_seconds()
     let ip_h = ksocial.platform.client_ip_hash(req)
     let ua = req_ua(req)
-    std.sync.Shared.with_mutex(shared, { mut s =>
+    let revoked_sid = std.sync.Shared.with_mutex(shared, { mut s =>
         if authenticate_request(mut s, cfg, req, "app", now) is .Some((sess, user)) {
             let _ok = s.identity.revoke_session_by_id(user.id, sess.id, "logout", now)
             s.identity.append_audit(ksocial.identity.make_audit("auth.logout", "succeeded", "", user.id, "", sess.auth_method, ip_h, ua, cid, user.id, "", now))
+            return sess.id.clone()
         }
+        ""
     })
+    if revoked_sid != "" {
+        pg_revoke_session(cfg, revoked_sid, "logout")
+    }
     http.Response.empty(204)
         .with_added_header("X-Correlation-Id", cid)
         .with_added_header("Set-Cookie", clear_session_cookie())

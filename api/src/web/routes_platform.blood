@@ -179,7 +179,7 @@ pub fn route_get_subscription(req: http.Request, shared: std.sync.Shared<std.syn
     match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
 }
 
-pub fn route_subscribe(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn route_subscribe(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
     let cfg = ksocial.platform.load_config()
     let org_id = req.param(0) ?? ""
     let body = match (try req.json<SubscribeRequest>()) {
@@ -192,6 +192,7 @@ pub fn route_subscribe(mut req: http.Request, shared: std.sync.Shared<std.sync.M
         try {
             let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_billing", cid, now)?
             let (sub, inv_opt) = s.billing.subscribe(ctx.tenant_id, body.plan_code, now)?
+            pg_persist_subscription_and_invoice(cfg, ctx, sub, inv_opt)?
             let pcode = if inv_opt is .Some(inv) { inv.payment_code.clone() } else { "" }
             let amt = if inv_opt is .Some(inv) { inv.amount } else { 0 }
             s.audit.append(ctx.tenant_id, ctx.user_id, "billing.subscription.updated", "subscription", sub.id, "succeeded", "", cid, ip_h, body.plan_code, now)
@@ -244,7 +245,7 @@ pub fn route_billing_usage(req: http.Request, shared: std.sync.Shared<std.sync.M
 }
 
 /// POST /v1/webhooks/sepay (BILLING-FR-001..003; returns HTTP 200 `{"success": true}` per SePay spec).
-pub fn route_sepay_webhook(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn route_sepay_webhook(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
     let cfg = ksocial.platform.load_config()
     let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
     let auth_hdr = req.header("Authorization")
@@ -262,6 +263,19 @@ pub fn route_sepay_webhook(mut req: http.Request, shared: std.sync.Shared<std.sy
     let res = std.sync.Shared.with_mutex(shared, { mut s =>
         try {
             let outcome = s.billing.process_sepay_webhook(payload, now)?
+            let settled_inv: Option<ksocial.billing.Invoice> = .None
+            if outcome == "matched" {
+                for inv in s.billing.invoices {
+                    if inv.status == "paid" && ((payload.code != "" && payload.code == inv.payment_code) || payload.content.contains(inv.payment_code)) {
+                        settled_inv = .Some(ksocial.billing.Invoice {
+                            id: inv.id.clone(), tenant_id: inv.tenant_id.clone(), subscription_id: inv.subscription_id.clone(),
+                            payment_code: inv.payment_code.clone(), amount: inv.amount, currency: inv.currency.clone(),
+                            status: inv.status.clone(), due_at: inv.due_at, paid_at: inv.paid_at, created_at: inv.created_at
+                        })
+                    }
+                }
+            }
+            pg_persist_sepay_outcome(cfg, payload, outcome, settled_inv)?
             s.audit.append("", "sepay_webhook", "billing.webhook.processed", "webhook_event", "${payload.id}", "succeeded", outcome, cid, ip_h, payload.code, now)
             Result.Ok(())
         } catch { e => Result.Err(e) }

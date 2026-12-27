@@ -14,7 +14,7 @@ fn is_state_changing(m: http.Method) -> bool {
 }
 
 /// Complete KSocial modular-monolith HTTP application (docs/06-backend/backend-architecture.md).
-layer App.Ksocial: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client } {
+layer App.Ksocial: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.Client } {
     let state: std.sync.Shared<std.sync.Mutex<BackendState>> = std.sync.Shared.new_mutex<BackendState>(BackendState.empty())
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -159,16 +159,23 @@ layer App.Ksocial: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Random, 
         if http.unmatched_response(req) is .Some(answer) {
             return answer.with_added_header("X-Correlation-Id", cid)
         }
+        let cfg = ksocial.platform.load_config()
+        if req.route_id != 0 && req.route_id != 1 && cfg.database_url != "" {
+            std.sync.Shared.with_mutex(state, { mut s => ensure_pg_hydrated(mut s, cfg) })
+        }
         // CSRF Origin check on state-changing browser requests (excluding external webhook)
         if is_state_changing(req.method()) && req.route_id != 116 {
-            let cfg = ksocial.platform.load_config()
             if !ksocial.platform.origin_is_allowed(req, cfg.allowed_origins) {
                 return err_resp(ksocial.kernel.AppError.forbidden("csrf_origin_denied", "request origin is not allowed"), cid)
             }
         }
         match req.route_id {
             0 => ok_json(200, Health { status: "ok", version: VERSION }, cid)
-            1 => ok_json(200, Health { status: "ready", version: VERSION }, cid)
+            1 => if pg_ready_check(cfg) {
+                ok_json(200, Health { status: "ready", version: VERSION }, cid)
+            } else {
+                err_resp(ksocial.kernel.AppError { status: 503, code: "database_unavailable", message: "PostgreSQL readiness check failed", details: [] }, cid)
+            }
             2 => route_providers(state, cid)
             3 => route_discover(mut req, state, cid)
             4 => route_register(mut req, state, cid)

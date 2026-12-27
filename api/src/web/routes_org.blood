@@ -60,7 +60,7 @@ pub fn route_patch_my_preferences(mut req: http.Request, shared: std.sync.Shared
 
 // ---- Organizations, Members, Invitations, Domains, SSO & RBAC Routes ----
 
-pub fn route_create_org(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn route_create_org(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } {
     let cfg = ksocial.platform.load_config()
     let body = match (try req.json<CreateOrgRequest>()) {
         .Ok(b) => b
@@ -72,7 +72,12 @@ pub fn route_create_org(mut req: http.Request, shared: std.sync.Shared<std.sync.
         try {
             if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
                 let org = s.organizations.create_organization(user.id, body.slug, body.name, now)?
-                let _sub = s.billing.subscribe(org.id, "free", now)
+                pg_persist_organization(cfg, org)?
+                let sub_res = s.billing.subscribe(org.id, "free", now)
+                if sub_res is .Ok((sub, inv_opt)) {
+                    let tctx = ksocial.kernel.TenantContext { tenant_id: org.id.clone(), user_id: user.id.clone(), role: "owner", correlation_id: cid.clone() }
+                    pg_persist_subscription_and_invoice(cfg, tctx, sub, inv_opt)?
+                }
                 s.audit.append(org.id, user.id, "org.created", "organization", org.id, "succeeded", "", cid, ip_h, org.slug, now)
                 return Result.Ok(org)
             }
