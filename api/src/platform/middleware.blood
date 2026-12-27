@@ -1,0 +1,141 @@
+namespace ksocial.platform
+
+/// Extract or generate a correlation ID for every HTTP request.
+pub fn correlation_id(req: http.Request) -> str needs { std.sys.Random } {
+    if req.header("X-Correlation-Id") is .Some(cid) {
+        let trimmed = cid.trim()
+        if trimmed.len() > 0 && trimmed.len() <= 128 { return trimmed }
+    }
+    ksocial.kernel.new_correlation_id()
+}
+
+/// CSRF Origin verification for state-changing requests (docs/05-identity-and-access/session-management.md).
+/// Requests without an `Origin` header (non-browser API clients/tests) pass; browser requests must match allow-list.
+pub fn origin_is_allowed(req: http.Request, allowed_origins: Vec<str>) -> bool {
+    let origin = req.header("Origin")
+    if origin is .None { return true }
+    let value = (origin ?? "").trim()
+    if value == "" { return true }
+    for o in allowed_origins {
+        if o == value { return true }
+    }
+    false
+}
+
+/// Extract hashed client IP from X-Forwarded-For or Remote-Addr (never store raw IP in audit logs).
+pub fn client_ip_hash(req: http.Request) -> str {
+    let raw = req.header("X-Forwarded-For") ?? (req.header("X-Real-Ip") ?? "127.0.0.1")
+    let first = raw.split(",")[0].trim()
+    ksocial.kernel.sha256_hex(first)
+}
+
+/// Sliding-window rate limiter entry.
+pub struct RateBucket {
+    key: str
+    window_start: u64
+    count: u64
+}
+
+pub struct RateLimiter {
+    buckets: Vec<RateBucket>
+}
+
+pub fn RateLimiter.new() -> RateLimiter {
+    RateLimiter { buckets: [] }
+}
+
+/// Returns true if the request is allowed within `max_requests` per `window_seconds`.
+pub fn RateLimiter.allow(mut rl: RateLimiter, key: str, max_requests: u64, window_seconds: u64, now: u64) -> bool {
+    let i: u64 = 0
+    while i < rl.buckets.len() {
+        if rl.buckets[i].key == key {
+            if now >= rl.buckets[i].window_start + window_seconds {
+                rl.buckets[i].window_start = now
+                rl.buckets[i].count = 1
+                return true
+            }
+            if rl.buckets[i].count >= max_requests {
+                return false
+            }
+            rl.buckets[i].count = rl.buckets[i].count + 1
+            return true
+        }
+        i = i + 1
+    }
+    rl.buckets.push(RateBucket { key: key.clone(), window_start: now, count: 1 })
+    true
+}
+
+/// Stored idempotent response for `Idempotency-Key` header support.
+pub struct IdempotencyEntry {
+    key: str
+    status: u16
+    body_json: str
+    created_at: u64
+}
+
+pub struct IdempotencyStore {
+    entries: Vec<IdempotencyEntry>
+}
+
+pub fn IdempotencyStore.new() -> IdempotencyStore {
+    IdempotencyStore { entries: [] }
+}
+
+pub fn IdempotencyStore.get(store: IdempotencyStore, key: str) -> Option<IdempotencyEntry> {
+    for e in store.entries {
+        if e.key == key {
+            return .Some(IdempotencyEntry { key: e.key.clone(), status: e.status, body_json: e.body_json.clone(), created_at: e.created_at })
+        }
+    }
+    .None
+}
+
+pub fn IdempotencyStore.put(mut store: IdempotencyStore, key: str, status: u16, body_json: str, now: u64) {
+    for e in store.entries {
+        if e.key == key { return }
+    }
+    store.entries.push(IdempotencyEntry { key: key.clone(), status, body_json: body_json.clone(), created_at: now })
+}
+
+/// Redact sensitive keys/values from structured log strings (NFR-SEC-002 / T-SEC-001).
+pub fn redact_sensitive(raw: str) -> str {
+    let lower = ksocial.identity.normalize_email(raw)
+    if lower.contains("password") || lower.contains("secret") || lower.contains("token") || lower.contains("authorization") || lower.contains("argon2id") || lower.contains("cookie") {
+        return "[REDACTED]"
+    }
+    raw.clone()
+}
+
+@derive(std.Json)
+pub struct StructuredLogLine {
+    level: str
+    event: str
+    correlation_id: str
+    detail: str
+    timestamp: u64
+}
+
+pub fn format_log_line(level: str, event: str, correlation_id: str, detail: str, now: u64) -> str {
+    std.json.encode(StructuredLogLine {
+        level: level.clone()
+        event: event.clone()
+        correlation_id: correlation_id.clone()
+        detail: redact_sensitive(detail)
+        timestamp: now
+    })
+}
+
+test "rate limiter enforces window and resets after window expires" {
+    let rl = RateLimiter.new()
+    assert rl.allow("login:ip1", 2, 60, 1000)
+    assert rl.allow("login:ip1", 2, 60, 1010)
+    assert !rl.allow("login:ip1", 2, 60, 1020)
+    assert rl.allow("login:ip1", 2, 60, 1060)
+}
+
+test "log redaction removes sensitive material" {
+    let line = format_log_line("info", "auth.login", "cor_1", "password=hunter2", 100)
+    assert !line.contains("hunter2")
+    assert line.contains("[REDACTED]")
+}

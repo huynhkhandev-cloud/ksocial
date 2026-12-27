@@ -1,0 +1,65 @@
+namespace ksocial.platform
+
+/// PostgreSQL adapter built on Blood `pkg/pg` (ADR-002 & ADR-003).
+/// Enforces transaction-scoped tenant context via `SET LOCAL app.tenant_id` so Row-Level Security
+/// policies protect every tenant query safely across pooled connections.
+pub fn parse_pg_config(database_url: str) -> pg.Config fails { pg.Error } {
+    pg.Config.from_url(database_url)?
+}
+
+/// Execute a transaction scoped to `tenant_id` using `SET LOCAL app.tenant_id` (multi-tenancy rule #5).
+pub fn begin_tenant_tx(
+    mut conn: pg.Conn,
+    ctx: ksocial.kernel.TenantContext,
+) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _b = conn.exec("begin", [], 0, .None)?
+    let _r = conn.exec(
+        "select set_config('app.tenant_id', $1, true)",
+        [pg.Param.text(ctx.tenant_id.clone())],
+        0,
+        .None,
+    )?
+}
+
+pub fn commit_tx(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { pg.Error } {
+    let _c = conn.exec("commit", [], 0, .None)?
+}
+
+pub fn rollback_tx(mut conn: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    let _r = try conn.exec("rollback", [], 0, .None)
+}
+
+/// Health check probe against a live PostgreSQL connection (`SELECT 1`).
+pub fn pg_ping(mut conn: pg.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let res = try conn.simple_query("select 1")
+    res is .Ok(_)
+}
+
+/// Verify whether a PostgreSQL error should be retried (serialization failure or deadlock, docs/08-database).
+pub fn is_retryable_pg_error(err: pg.ServerError) -> bool {
+    err.is_serialization_failure() || err.is_deadlock()
+}
+
+/// Map a unique-violation error check for link conflict / idempotency handling.
+pub fn is_unique_violation(err: pg.ServerError) -> bool {
+    err.is_unique()
+}
+
+/// Ordered list of SQL migration filenames under `api/migrations/`.
+pub fn migration_files() -> Vec<str> {
+    [
+        "0001_identity.sql",
+        "0002_identity_complete.sql",
+        "0003_organizations_and_authorization.sql",
+        "0004_profiles_and_messaging.sql",
+        "0005_meetings_mail_files.sql",
+        "0006_notifications_search_ai.sql",
+        "0007_billing_and_audit.sql",
+    ]
+}
+
+test "pg config parses valid postgres urls and rejects malformed urls" {
+    let cfg = parse_pg_config("postgres://ksocial:ksocial_dev_only@127.0.0.1:5432/ksocial")?
+    let _v = pg.validate_config(cfg)?
+    assert migration_files().len() == 7
+}

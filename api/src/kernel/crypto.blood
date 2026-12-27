@@ -1,0 +1,87 @@
+namespace ksocial.kernel
+
+/// Lowercase SHA-256 hex digest of a UTF-8 string. Used for token hashing, state hashing, and IP hashing.
+pub fn sha256_hex(input: str) -> str {
+    hex(std.crypto.sha256(std.bytes.of_str(input)))
+}
+
+/// Constant-time string comparison.
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b))
+}
+
+/// HMAC-SHA256 hex signature.
+pub fn hmac_sha256_hex(key: str, data: str) -> str {
+    hex(std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str(data)))
+}
+
+/// Constant-time HMAC-SHA256 hex verification.
+pub fn hmac_sha256_verify_hex(key: str, data: str, expected_hex: str) -> bool {
+    let expected = from_hex(expected_hex)
+    if expected is .Some(tag) {
+        return std.crypto.hmac_sha256_verify(std.bytes.of_str(key), std.bytes.of_str(data), tag)
+    }
+    false
+}
+
+/// Derive a 32-byte AES-256 key from a configured master secret string.
+fn derive_key32(master_secret: str) -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str(master_secret))
+}
+
+/// Envelope-encrypt a secret using AES-256-GCM with a key ID (`kid`), random 12-byte nonce, and AAD.
+/// Output format: `v1:<kid>:<base64url(nonce)>:<base64url(ciphertext+tag)>`.
+pub fn envelope_encrypt(kid: str, master_secret: str, aad: str, plaintext: str) -> Option<str> needs { std.sys.Random } {
+    let key = derive_key32(master_secret)
+    let nonce_res = try std.sys.Random.bytes(12)
+    let nonce = match nonce_res {
+        .Ok(n) => n
+        .Err(_) => return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let sealed = try std.crypto.aes_gcm_seal(key, nonce, std.bytes.of_str(aad), std.bytes.of_str(plaintext), mut out)
+    if sealed is .Err(_) { return .None }
+    .Some("v1:${kid}:${base64url(nonce)}:${base64url(out)}")
+}
+
+/// Decrypt an envelope-encrypted ciphertext produced by `envelope_encrypt`.
+pub fn envelope_decrypt(master_secret: str, aad: str, envelope: str) -> Option<str> {
+    let parts = envelope.split(":")
+    if parts.len() != 4 { return .None }
+    if parts[0] != "v1" { return .None }
+    let nonce = from_base64url(parts[2])
+    let sealed = from_base64url(parts[3])
+    if nonce is .Some(n) && sealed is .Some(ct) {
+        let key = derive_key32(master_secret)
+        let out = std.bytes.Bytes.new()
+        let res = try std.crypto.aes_gcm_open(key, n, std.bytes.of_str(aad), ct, mut out)
+        if res is .Ok(_) {
+            return try out.to_str()
+        }
+    }
+    .None
+}
+
+/// Return last-4 fingerprint for write-only secrets (AUTH-SSO-006).
+pub fn secret_last4(secret: str) -> str {
+    let n = secret.len()
+    if n <= 4 { return "****" }
+    secret[n - 4..n].clone()
+}
+
+test "envelope encryption round-trips and fails on wrong aad or tampered ciphertext" {
+    provide { std.sys.Host } {
+        let enc = envelope_encrypt("k1", "master-secret-for-test", "org:1:idp", "top-secret-client-key") ?? ""
+        assert enc.starts_with("v1:k1:")
+        assert !enc.contains("top-secret")
+        assert envelope_decrypt("master-secret-for-test", "org:1:idp", enc) == Option.Some("top-secret-client-key")
+        assert envelope_decrypt("master-secret-for-test", "org:2:idp", enc) is .None
+        assert envelope_decrypt("wrong-master", "org:1:idp", enc) is .None
+    }
+}
+
+test "hmac verify succeeds on valid tag and fails on tampered data" {
+    let sig = hmac_sha256_hex("webhook-key", "{\"id\":42}")
+    assert hmac_sha256_verify_hex("webhook-key", "{\"id\":42}", sig)
+    assert !hmac_sha256_verify_hex("webhook-key", "{\"id\":43}", sig)
+}

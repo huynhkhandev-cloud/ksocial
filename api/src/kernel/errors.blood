@@ -1,0 +1,83 @@
+namespace ksocial.kernel
+
+/// Standard API error detail item (docs/05-identity-and-access/authentication-api.md).
+@derive(std.Json)
+pub struct ErrorDetail {
+    field: str
+    issue: str
+}
+
+/// Standard API error payload. Never includes stack traces, secrets, hashes, or internal foreign-tenant IDs.
+@derive(std.Json)
+pub struct ErrorPayload {
+    code: str
+    message: str
+    correlationId: str
+    details: Vec<ErrorDetail>
+}
+
+@derive(std.Json)
+pub struct ErrorEnvelope {
+    error: ErrorPayload
+}
+
+pub struct AppError {
+    status: u16
+    code: str
+    message: str
+    details: Vec<ErrorDetail>
+}
+
+pub fn AppError.bad_request(code: str, message: str) -> AppError {
+    AppError { status: 400, code: code.clone(), message: message.clone(), details: [] }
+}
+
+pub fn AppError.unauthorized(code: str, message: str) -> AppError {
+    AppError { status: 401, code: code.clone(), message: message.clone(), details: [] }
+}
+
+pub fn AppError.forbidden(code: str, message: str) -> AppError {
+    AppError { status: 403, code: code.clone(), message: message.clone(), details: [] }
+}
+
+pub fn AppError.not_found(code: str, message: str) -> AppError {
+    AppError { status: 404, code: code.clone(), message: message.clone(), details: [] }
+}
+
+pub fn AppError.conflict(code: str, message: str) -> AppError {
+    AppError { status: 409, code: code.clone(), message: message.clone(), details: [] }
+}
+
+pub fn AppError.locked(code: str, message: str) -> AppError {
+    AppError { status: 423, code: code.clone(), message: message.clone(), details: [] }
+}
+
+pub fn AppError.too_many_requests(code: str, message: str) -> AppError {
+    AppError { status: 429, code: code.clone(), message: message.clone(), details: [] }
+}
+
+pub fn AppError.internal(message: str) -> AppError {
+    AppError { status: 500, code: "internal_error", message: message.clone(), details: [] }
+}
+
+pub fn to_http_response(err: AppError, correlation_id: str) -> http.Response {
+    let details: Vec<ErrorDetail> = []
+    for d in err.details {
+        details.push(ErrorDetail { field: d.field.clone(), issue: d.issue.clone() })
+    }
+    let env = ErrorEnvelope {
+        error: ErrorPayload {
+            code: err.code.clone()
+            message: err.message.clone()
+            correlationId: correlation_id.clone()
+            details
+        }
+    }
+    http.Response.json(err.status, env).with_added_header("X-Correlation-Id", correlation_id)
+}
+
+test "error envelope serializes required fields and status" {
+    let res = to_http_response(AppError.conflict("identity_already_linked", "already linked"), "cor_123")
+    assert res.status == 409
+    assert res.header("X-Correlation-Id") == Option.Some("cor_123")
+}

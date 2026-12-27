@@ -87,3 +87,69 @@ test "hex round trips and rejects bad input" {
     assert from_hex("4") is .None
     assert from_hex("zz") is .None
 }
+
+fn b64url_val(b: u8) -> Option<u8> {
+    if b >= 65 && b <= 90 { return .Some(b - 65) }
+    if b >= 97 && b <= 122 { return .Some(b - 71) }
+    if b >= 48 && b <= 57 { return .Some(b + 4) }
+    if b == 45 || b == 43 { return .Some(62) }
+    if b == 95 || b == 47 { return .Some(63) }
+    .None
+}
+
+/// Decode unpadded (or padded) base64url into raw bytes.
+pub fn from_base64url(s: str) -> Option<Vec<u8>> {
+    let trimmed = s.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let len = bytes.len()
+    while len > 0 && bytes[len - 1] == 61 { len = len - 1 }
+    if len % 4 == 1 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 3 < len {
+        let a = b64url_val(bytes[i])
+        let b = b64url_val(bytes[i + 1])
+        let c = b64url_val(bytes[i + 2])
+        let d = b64url_val(bytes[i + 3])
+        if a is .Some(v0) && b is .Some(v1) && c is .Some(v2) && d is .Some(v3) {
+            let n = (v0.to_u64() << 18) | (v1.to_u64() << 12) | (v2.to_u64() << 6) | v3.to_u64()
+            out.push(((n >> 16) & 255).to_u8())
+            out.push(((n >> 8) & 255).to_u8())
+            out.push((n & 255).to_u8())
+        } else {
+            return .None
+        }
+        i = i + 4
+    }
+    let rem = len - i
+    if rem == 2 {
+        let a = b64url_val(bytes[i])
+        let b = b64url_val(bytes[i + 1])
+        if a is .Some(v0) && b is .Some(v1) {
+            let n = (v0.to_u64() << 18) | (v1.to_u64() << 12)
+            out.push(((n >> 16) & 255).to_u8())
+        } else {
+            return .None
+        }
+    } else if rem == 3 {
+        let a = b64url_val(bytes[i])
+        let b = b64url_val(bytes[i + 1])
+        let c = b64url_val(bytes[i + 2])
+        if a is .Some(v0) && b is .Some(v1) && c is .Some(v2) {
+            let n = (v0.to_u64() << 18) | (v1.to_u64() << 12) | (v2.to_u64() << 6)
+            out.push(((n >> 16) & 255).to_u8())
+            out.push(((n >> 8) & 255).to_u8())
+        } else {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+test "base64url decode round-trips RFC 4648 vectors" {
+    let dec = from_base64url("Zm9vYmFy") ?? []
+    assert (std.text.from_utf8(dec) ?? "") == "foobar"
+    let dec2 = from_base64url("Zm9vYg") ?? []
+    assert (std.text.from_utf8(dec2) ?? "") == "foob"
+    assert from_base64url("a") is .None
+}

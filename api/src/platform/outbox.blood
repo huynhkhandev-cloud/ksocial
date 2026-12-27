@@ -1,0 +1,130 @@
+namespace ksocial.platform
+
+/// Transactional outbox record for reliable at-least-once event & email delivery (NFR-REL-004).
+@derive(std.Json)
+pub struct OutboxRecord {
+    id: str
+    event_type: str
+    aggregate_id: str
+    tenant_id: str
+    payload_json: str
+    attempts: u32
+    max_attempts: u32
+    status: str
+    next_attempt_at: u64
+    last_error: str
+    created_at: u64
+}
+
+pub struct OutboxStore {
+    records: Vec<OutboxRecord>
+}
+
+pub fn OutboxStore.new() -> OutboxStore {
+    OutboxStore { records: [] }
+}
+
+pub fn OutboxStore.enqueue(mut s: OutboxStore, id: str, event_type: str, aggregate_id: str, tenant_id: str, payload_json: str, now: u64) {
+    s.records.push(OutboxRecord {
+        id: id.clone()
+        event_type: event_type.clone()
+        aggregate_id: aggregate_id.clone()
+        tenant_id: tenant_id.clone()
+        payload_json: payload_json.clone()
+        attempts: 0
+        max_attempts: 5
+        status: "pending"
+        next_attempt_at: now
+        last_error: ""
+        created_at: now
+    })
+}
+
+pub fn OutboxStore.due_records(s: OutboxStore, now: u64) -> Vec<OutboxRecord> {
+    let out: Vec<OutboxRecord> = []
+    for r in s.records {
+        if r.status == "pending" && r.next_attempt_at <= now {
+            out.push(OutboxRecord {
+                id: r.id.clone()
+                event_type: r.event_type.clone()
+                aggregate_id: r.aggregate_id.clone()
+                tenant_id: r.tenant_id.clone()
+                payload_json: r.payload_json.clone()
+                attempts: r.attempts
+                max_attempts: r.max_attempts
+                status: r.status.clone()
+                next_attempt_at: r.next_attempt_at
+                last_error: r.last_error.clone()
+                created_at: r.created_at
+            })
+        }
+    }
+    out
+}
+
+pub fn OutboxStore.mark_delivered(mut s: OutboxStore, id: str) {
+    let i: u64 = 0
+    while i < s.records.len() {
+        if s.records[i].id == id {
+            s.records[i].status = "delivered"
+            return
+        }
+        i = i + 1
+    }
+}
+
+/// Exponential backoff on failure; moves to `dead_letter` once `attempts >= max_attempts`.
+pub fn OutboxStore.mark_failed(mut s: OutboxStore, id: str, err_msg: str, now: u64) {
+    let i: u64 = 0
+    while i < s.records.len() {
+        if s.records[i].id == id {
+            let next_attempts = s.records[i].attempts + 1
+            s.records[i].attempts = next_attempts
+            s.records[i].last_error = err_msg.clone()
+            if next_attempts >= s.records[i].max_attempts {
+                s.records[i].status = "dead_letter"
+            } else {
+                let backoff: u64 = 30u64 << (next_attempts - 1).to_u64()
+                s.records[i].next_attempt_at = now + backoff
+            }
+            return
+        }
+        i = i + 1
+    }
+}
+
+pub fn OutboxStore.dead_letters(s: OutboxStore) -> Vec<OutboxRecord> {
+    let out: Vec<OutboxRecord> = []
+    for r in s.records {
+        if r.status == "dead_letter" {
+            out.push(OutboxRecord {
+                id: r.id.clone()
+                event_type: r.event_type.clone()
+                aggregate_id: r.aggregate_id.clone()
+                tenant_id: r.tenant_id.clone()
+                payload_json: r.payload_json.clone()
+                attempts: r.attempts
+                max_attempts: r.max_attempts
+                status: r.status.clone()
+                next_attempt_at: r.next_attempt_at
+                last_error: r.last_error.clone()
+                created_at: r.created_at
+            })
+        }
+    }
+    out
+}
+
+test "outbox retries with backoff and dead-letters after max attempts" {
+    let ob = OutboxStore.new()
+    ob.enqueue("e1", "identity.user_registered.v1", "u1", "", "{}", 100)
+    assert ob.due_records(100).len() == 1
+    ob.mark_failed("e1", "timeout", 100)
+    assert ob.due_records(110).len() == 0
+    assert ob.due_records(130).len() == 1
+    ob.mark_failed("e1", "timeout", 130)
+    ob.mark_failed("e1", "timeout", 200)
+    ob.mark_failed("e1", "timeout", 400)
+    ob.mark_failed("e1", "timeout", 800)
+    assert ob.dead_letters().len() == 1
+}

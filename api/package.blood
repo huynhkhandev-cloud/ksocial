@@ -4,6 +4,8 @@ Package {
     entry: "ksocial.main"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jwt", source: .Blood }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

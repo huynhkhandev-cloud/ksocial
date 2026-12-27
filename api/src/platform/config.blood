@@ -1,0 +1,99 @@
+namespace ksocial.platform
+
+/// Runtime backend configuration loaded from environment variables (12-factor).
+/// Secrets are never logged or returned in API responses (NFR-SEC-002).
+pub struct AppConfig {
+    api_public_url: str
+    app_public_url: str
+    database_url: str
+    master_key_id: str
+    master_encryption_key: str
+    session_signing_key: str
+    registration_open: bool
+    require_email_verification: bool
+    google_client_id: str
+    google_client_secret: str
+    kauth_client_id: str
+    kauth_client_secret: str
+    cloudflare_account_id: str
+    cloudflare_email_token: str
+    mail_from: str
+    sepay_webhook_api_key: str
+    sepay_webhook_hmac_secret: str
+    sfu_url: str
+    sfu_api_key: str
+    sfu_api_secret: str
+    s3_endpoint: str
+    s3_bucket: str
+    s3_signing_secret: str
+    ai_default_base_url: str
+    ai_default_api_key: str
+    allowed_origins: Vec<str>
+    environment: str
+}
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback.clone()
+}
+
+pub fn load_config() -> AppConfig needs { std.sys.Env } {
+    let raw_origins = env_or("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:5174,http://127.0.0.1:5173,http://127.0.0.1:5174,http://localhost:8080")
+    let origins: Vec<str> = []
+    for o in raw_origins.split(",") {
+        let t = o.trim()
+        if t != "" { origins.push(t) }
+    }
+    AppConfig {
+        api_public_url: env_or("API_PUBLIC_URL", "http://localhost:8080")
+        app_public_url: env_or("APP_PUBLIC_URL", "http://localhost:5173")
+        database_url: env_or("DATABASE_URL", "")
+        master_key_id: env_or("MASTER_KEY_ID", "k1")
+        master_encryption_key: env_or("MASTER_ENCRYPTION_KEY", "dev-only-master-key-change-in-production-32b")
+        session_signing_key: env_or("SESSION_SIGNING_KEY", "dev-only-session-signing-key-change-in-prod-32b")
+        registration_open: env_or("REGISTRATION_OPEN", "true") == "true"
+        require_email_verification: env_or("REQUIRE_EMAIL_VERIFICATION", "false") == "true"
+        google_client_id: env_or("GOOGLE_CLIENT_ID", "")
+        google_client_secret: env_or("GOOGLE_CLIENT_SECRET", "")
+        kauth_client_id: env_or("KAUTH_CLIENT_ID", "")
+        kauth_client_secret: env_or("KAUTH_CLIENT_SECRET", "")
+        cloudflare_account_id: env_or("CLOUDFLARE_ACCOUNT_ID", "")
+        cloudflare_email_token: env_or("CLOUDFLARE_EMAIL_API_TOKEN", "")
+        mail_from: env_or("MAIL_FROM", "no-reply@ksocial.local")
+        sepay_webhook_api_key: env_or("SEPAY_WEBHOOK_API_KEY", "dev-sepay-api-key")
+        sepay_webhook_hmac_secret: env_or("SEPAY_WEBHOOK_HMAC_SECRET", "dev-sepay-hmac-secret")
+        sfu_url: env_or("SFU_URL", "wss://sfu.ksocial.local")
+        sfu_api_key: env_or("SFU_API_KEY", "dev-sfu-key")
+        sfu_api_secret: env_or("SFU_API_SECRET", "dev-sfu-secret-32-bytes-minimum!!")
+        s3_endpoint: env_or("S3_ENDPOINT", "https://storage.ksocial.local")
+        s3_bucket: env_or("S3_BUCKET", "ksocial-files")
+        s3_signing_secret: env_or("S3_SIGNING_SECRET", "dev-s3-signing-secret")
+        ai_default_base_url: env_or("AI_DEFAULT_BASE_URL", "https://api.openai.com/v1")
+        ai_default_api_key: env_or("AI_DEFAULT_API_KEY", "")
+        allowed_origins: origins
+        environment: env_or("APP_ENV", "local")
+    }
+}
+
+/// Fail-fast validation for production environments (docs/15-devops/devops-and-operations.md).
+pub fn validate_production_config(cfg: AppConfig) -> Option<str> {
+    if cfg.environment != "production" { return .None }
+    if cfg.master_encryption_key.starts_with("dev-only-") || cfg.master_encryption_key.len() < 32 {
+        return .Some("MASTER_ENCRYPTION_KEY must be set (>= 32 chars) in production")
+    }
+    if cfg.session_signing_key.starts_with("dev-only-") || cfg.session_signing_key.len() < 32 {
+        return .Some("SESSION_SIGNING_KEY must be set (>= 32 chars) in production")
+    }
+    if cfg.database_url == "" {
+        return .Some("DATABASE_URL is required in production")
+    }
+    .None
+}
+
+test "production config rejects default dev secrets" {
+    provide { std.sys.Host } {
+        let cfg = load_config()
+        assert validate_production_config(cfg) is .None
+        cfg.environment = "production"
+        assert validate_production_config(cfg) is .Some(_)
+    }
+}

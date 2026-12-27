@@ -1,0 +1,30 @@
+namespace ksocial.kernel
+
+/// Verified tenant context passed into tenant-scoped repositories and use cases (ORG-FR-001).
+/// Never constructed directly from untrusted client headers without membership verification.
+pub struct TenantContext {
+    tenant_id: str
+    user_id: str
+    role: str
+    correlation_id: str
+}
+
+/// Versioned integration event envelope (`<module>.<entity>_<past_tense>.v<N>`).
+@derive(std.Json)
+pub struct IntegrationEvent {
+    id: str
+    event_type: str
+    aggregate_id: str
+    tenant_id: str
+    payload_json: str
+    occurred_at: u64
+}
+
+pub fn event_name(module_name: str, entity_action: str, version: u32) -> str {
+    "${module_name}.${entity_action}.v${version}"
+}
+
+test "event naming follows development standards" {
+    assert event_name("identity", "user_registered", 1) == "identity.user_registered.v1"
+    assert event_name("billing", "payment_received", 1) == "billing.payment_received.v1"
+}

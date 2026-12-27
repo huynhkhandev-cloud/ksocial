@@ -1,0 +1,78 @@
+namespace ksocial.kernel
+
+/// Return current Unix epoch time in seconds.
+pub fn now_unix_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { return 0 }
+    (ns / 1000000000).to_u64()
+}
+
+/// Return current Unix epoch time in milliseconds.
+pub fn now_unix_millis() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { return 0 }
+    (ns / 1000000).to_u64()
+}
+
+/// Format 16 raw bytes as canonical hyphenated lowercase UUID (8-4-4-4-12).
+pub fn format_uuid(bytes: [u8]) -> str {
+    let h = hex(bytes)
+    if h.len() < 32 { return "00000000-0000-7000-8000-000000000000" }
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+/// Generate a time-ordered RFC 9562 UUIDv7 using wall clock milliseconds and CSPRNG bytes.
+pub fn new_uuid_v7() -> str needs { std.sys.Clock, std.sys.Random } {
+    let ms = now_unix_millis()
+    let rand = try std.sys.Random.bytes(10)
+    let r: Vec<u8> = match rand {
+        .Ok(b) => b
+        .Err(_) => [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    }
+    let out: Vec<u8> = []
+    out.push(((ms >> 40) & 255).to_u8())
+    out.push(((ms >> 32) & 255).to_u8())
+    out.push(((ms >> 24) & 255).to_u8())
+    out.push(((ms >> 16) & 255).to_u8())
+    out.push(((ms >> 8) & 255).to_u8())
+    out.push((ms & 255).to_u8())
+    // Version 7 (0111xxxx)
+    out.push((r[0] & 15u8) | 112u8)
+    out.push(r[1])
+    // Variant 10xxxxxx
+    out.push((r[2] & 63u8) | 128u8)
+    out.push(r[3])
+    out.push(r[4])
+    out.push(r[5])
+    out.push(r[6])
+    out.push(r[7])
+    out.push(r[8])
+    out.push(r[9])
+    format_uuid(out)
+}
+
+/// Generate a URL-safe random token of `num_bytes` bytes (e.g. 32 bytes -> 43 chars).
+pub fn random_urlsafe(num_bytes: u64) -> str needs { std.sys.Random } {
+    let res = try std.sys.Random.bytes(num_bytes)
+    match res {
+        .Ok(b) => base64url(b)
+        .Err(_) => ""
+    }
+}
+
+/// Generate a correlation ID for request tracing.
+pub fn new_correlation_id() -> str needs { std.sys.Random } {
+    let tok = random_urlsafe(12)
+    if tok == "" { return "cor_fallback" }
+    "cor_${tok}"
+}
+
+test "uuid v7 has canonical format and version/variant bits" {
+    provide { std.sys.Host } {
+        let a = new_uuid_v7()
+        let b = new_uuid_v7()
+        assert a.len() == 36
+        assert a[14..15] == "7"
+        assert a != b
+    }
+}
