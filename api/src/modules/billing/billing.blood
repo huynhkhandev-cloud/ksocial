@@ -1,0 +1,583 @@
+namespace ksocial.billing
+
+/// Subscription plan (exact integer minor units in VND; never float — docs/08-database).
+@derive(std.Json)
+pub struct Plan {
+    id: str
+    code: str
+    name: str
+    version: u32
+    price_amount: u64
+    currency: str
+    billing_interval: str
+    max_seats: u32
+    max_storage_mb: u64
+    monthly_ai_tokens: u64
+    sso_enabled: bool
+    status: str
+}
+
+/// Subscription state machine: trialing -> active -> past_due -> canceled | expired (BILLING-FR-005).
+@derive(std.Json)
+pub struct Subscription {
+    id: str
+    tenant_id: str
+    plan_id: str
+    pending_plan_id: str
+    status: str
+    current_period_start: u64
+    current_period_end: u64
+    canceled_at: u64
+    updated_at: u64
+}
+
+@derive(std.Json)
+pub struct Invoice {
+    id: str
+    tenant_id: str
+    subscription_id: str
+    payment_code: str
+    amount: u64
+    currency: str
+    status: str
+    due_at: u64
+    paid_at: u64
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct Payment {
+    id: str
+    tenant_id: str
+    invoice_id: str
+    sepay_event_id: u64
+    amount: u64
+    currency: str
+    gateway: str
+    reference_code: str
+    status: str
+    paid_at: u64
+}
+
+@derive(std.Json)
+pub struct WebhookEventRecord {
+    id: str
+    external_event_id: u64
+    outcome: str
+    received_at: u64
+}
+
+@derive(std.Json)
+pub struct ReconciliationItem {
+    id: str
+    sepay_event_id: u64
+    payment_code: str
+    expected_amount: u64
+    received_amount: u64
+    reason: str
+    status: str
+    resolution_note: str
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct UsageCounter {
+    tenant_id: str
+    metric: str
+    period_key: str
+    value: u64
+}
+
+/// Verified SePay webhook payload schema (docs/11-integrations/integration-architecture.md).
+@derive(std.Json)
+pub struct SePayWebhookPayload {
+    id: u64
+    gateway: str
+    transactionDate: str
+    accountNumber: str
+    subAccount: str
+    code: str
+    content: str
+    transferType: str
+    description: str
+    transferAmount: u64
+    accumulated: u64
+    referenceCode: str
+}
+
+/// SePay requires HTTP 200/201 with body `{"success": true}`.
+@derive(std.Json)
+pub struct SePayWebhookAck {
+    success: bool
+}
+
+pub struct BillingStore {
+    plans: Vec<Plan>
+    subscriptions: Vec<Subscription>
+    invoices: Vec<Invoice>
+    payments: Vec<Payment>
+    webhook_events: Vec<WebhookEventRecord>
+    reconciliation_queue: Vec<ReconciliationItem>
+    usage_counters: Vec<UsageCounter>
+}
+
+pub fn BillingStore.new() -> BillingStore {
+    let default_plans: Vec<Plan> = [
+        Plan {
+            id: "plan-free-v1", code: "free", name: "Free", version: 1,
+            price_amount: 0, currency: "VND", billing_interval: "monthly",
+            max_seats: 10, max_storage_mb: 2048, monthly_ai_tokens: 50000,
+            sso_enabled: false, status: "active"
+        },
+        Plan {
+            id: "plan-pro-v1", code: "pro", name: "Pro", version: 1,
+            price_amount: 499000, currency: "VND", billing_interval: "monthly",
+            max_seats: 100, max_storage_mb: 51200, monthly_ai_tokens: 1000000,
+            sso_enabled: true, status: "active"
+        },
+        Plan {
+            id: "plan-enterprise-v1", code: "enterprise", name: "Enterprise", version: 1,
+            price_amount: 1990000, currency: "VND", billing_interval: "monthly",
+            max_seats: 1000, max_storage_mb: 512000, monthly_ai_tokens: 10000000,
+            sso_enabled: true, status: "active"
+        },
+    ]
+    BillingStore {
+        plans: default_plans
+        subscriptions: []
+        invoices: []
+        payments: []
+        webhook_events: []
+        reconciliation_queue: []
+        usage_counters: []
+    }
+}
+
+fn clone_plan(p: Plan) -> Plan {
+    Plan {
+        id: p.id.clone(), code: p.code.clone(), name: p.name.clone(), version: p.version,
+        price_amount: p.price_amount, currency: p.currency.clone(), billing_interval: p.billing_interval.clone(),
+        max_seats: p.max_seats, max_storage_mb: p.max_storage_mb, monthly_ai_tokens: p.monthly_ai_tokens,
+        sso_enabled: p.sso_enabled, status: p.status.clone()
+    }
+}
+
+fn clone_sub(sub: Subscription) -> Subscription {
+    Subscription {
+        id: sub.id.clone(), tenant_id: sub.tenant_id.clone(), plan_id: sub.plan_id.clone(),
+        pending_plan_id: sub.pending_plan_id.clone(), status: sub.status.clone(),
+        current_period_start: sub.current_period_start, current_period_end: sub.current_period_end,
+        canceled_at: sub.canceled_at, updated_at: sub.updated_at
+    }
+}
+
+fn clone_inv(inv: Invoice) -> Invoice {
+    Invoice {
+        id: inv.id.clone(), tenant_id: inv.tenant_id.clone(), subscription_id: inv.subscription_id.clone(),
+        payment_code: inv.payment_code.clone(), amount: inv.amount, currency: inv.currency.clone(),
+        status: inv.status.clone(), due_at: inv.due_at, paid_at: inv.paid_at, created_at: inv.created_at
+    }
+}
+
+pub fn BillingStore.list_plans(s: BillingStore) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    for p in s.plans {
+        if p.status == "active" { out.push(clone_plan(p)) }
+    }
+    out
+}
+
+pub fn BillingStore.create_plan(
+    mut s: BillingStore,
+    code: str,
+    name: str,
+    price_amount: u64,
+    max_seats: u32,
+    max_storage_mb: u64,
+    monthly_ai_tokens: u64,
+    sso_enabled: bool,
+) -> Result<Plan, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    for p in s.plans {
+        if p.code == code && p.status == "active" {
+            return .Err(ksocial.kernel.AppError.conflict("plan_exists", "plan code already exists"))
+        }
+    }
+    let p = Plan {
+        id: ksocial.kernel.new_uuid_v7()
+        code: code.clone()
+        name: name.clone()
+        version: 1
+        price_amount
+        currency: "VND"
+        billing_interval: "monthly"
+        max_seats
+        max_storage_mb
+        monthly_ai_tokens
+        sso_enabled
+        status: "active"
+    }
+    let out = clone_plan(p)
+    s.plans.push(p)
+    .Ok(out)
+}
+
+pub fn BillingStore.find_plan_by_code(s: BillingStore, code: str) -> Option<Plan> {
+    for p in s.plans {
+        if p.code == code && p.status == "active" { return .Some(clone_plan(p)) }
+    }
+    .None
+}
+
+pub fn BillingStore.get_subscription(s: BillingStore, tenant_id: str) -> Option<Subscription> {
+    for sub in s.subscriptions {
+        if sub.tenant_id == tenant_id { return .Some(clone_sub(sub)) }
+    }
+    .None
+}
+
+/// Subscribe or upgrade a tenant to a plan. Paid plans create an open invoice with a unique `KSOC...` payment code;
+/// the subscription stays `trialing`/`past_due` until a verified SePay webhook settles the invoice (BILLING-FR-001/005).
+pub fn BillingStore.subscribe(
+    mut s: BillingStore,
+    tenant_id: str,
+    plan_code: str,
+    now: u64,
+) -> Result<(Subscription, Option<Invoice>), ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let plan_opt = s.find_plan_by_code(plan_code)
+    if plan_opt is .None {
+        return .Err(ksocial.kernel.AppError.not_found("plan_not_found", "plan not found"))
+    }
+    let plan = plan_opt ?? Plan { id: "", code: "", name: "", version: 1, price_amount: 0, currency: "VND", billing_interval: "monthly", max_seats: 1, max_storage_mb: 1, monthly_ai_tokens: 1, sso_enabled: false, status: "active" }
+    let period_end = now + 2592000
+    let sub_id = ksocial.kernel.new_uuid_v7()
+    let existing_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.subscriptions.len() {
+        if s.subscriptions[i].tenant_id == tenant_id { existing_idx = .Some(i) }
+        i = i + 1
+    }
+
+    if plan.price_amount == 0 {
+        // Free plan activates immediately
+        if existing_idx is .Some(idx) {
+            s.subscriptions[idx].pending_plan_id = plan.id.clone()
+            s.subscriptions[idx].updated_at = now
+            return .Ok((clone_sub(s.subscriptions[idx]), .None))
+        }
+        let sub = Subscription {
+            id: sub_id, tenant_id: tenant_id.clone(), plan_id: plan.id.clone(), pending_plan_id: "",
+            status: "active", current_period_start: now, current_period_end: period_end, canceled_at: 0, updated_at: now
+        }
+        let copy = clone_sub(sub)
+        s.subscriptions.push(sub)
+        return .Ok((copy, .None))
+    }
+
+    let final_sub = if existing_idx is .Some(idx) {
+        s.subscriptions[idx].plan_id = plan.id.clone()
+        s.subscriptions[idx].status = "past_due"
+        s.subscriptions[idx].updated_at = now
+        clone_sub(s.subscriptions[idx])
+    } else {
+        let sub = Subscription {
+            id: sub_id.clone(), tenant_id: tenant_id.clone(), plan_id: plan.id.clone(), pending_plan_id: "",
+            status: "trialing", current_period_start: now, current_period_end: period_end, canceled_at: 0, updated_at: now
+        }
+        let copy = clone_sub(sub)
+        s.subscriptions.push(sub)
+        copy
+    }
+    let rand_code = ksocial.kernel.hex(std.bytes.of_str(ksocial.kernel.random_urlsafe(4)))
+    let short_code = if rand_code.len() >= 8 { rand_code[0..8].clone() } else { rand_code }
+    let pay_code = "KSOC${short_code}"
+    let inv = Invoice {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: tenant_id.clone()
+        subscription_id: final_sub.id.clone()
+        payment_code: pay_code
+        amount: plan.price_amount
+        currency: plan.currency.clone()
+        status: "open"
+        due_at: now + 604800
+        paid_at: 0
+        created_at: now
+    }
+    let inv_copy = clone_inv(inv)
+    s.invoices.push(inv)
+    .Ok((final_sub, .Some(inv_copy)))
+}
+
+pub fn BillingStore.cancel_subscription(mut s: BillingStore, tenant_id: str, now: u64) -> Result<Subscription, ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.subscriptions.len() {
+        if s.subscriptions[i].tenant_id == tenant_id {
+            s.subscriptions[i].status = "canceled"
+            s.subscriptions[i].canceled_at = now
+            s.subscriptions[i].updated_at = now
+            return .Ok(clone_sub(s.subscriptions[i]))
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("subscription_not_found", "subscription not found"))
+}
+
+/// BILLING-FR-001: Constant-time verification of SePay webhook authentication (Apikey or HMAC-SHA256).
+pub fn verify_sepay_auth(
+    cfg: ksocial.platform.AppConfig,
+    auth_header: Option<str>,
+    hmac_header: Option<str>,
+    raw_body: str,
+) -> bool {
+    if auth_header is .Some(hdr) {
+        let trimmed = hdr.trim()
+        let expected = "Apikey ${cfg.sepay_webhook_api_key}"
+        if cfg.sepay_webhook_api_key != "" && ksocial.kernel.ct_eq_str(trimmed, expected) {
+            return true
+        }
+    }
+    if hmac_header is .Some(sig) {
+        if cfg.sepay_webhook_hmac_secret != "" && ksocial.kernel.hmac_sha256_verify_hex(cfg.sepay_webhook_hmac_secret, raw_body, sig.trim()) {
+            return true
+        }
+    }
+    false
+}
+
+/// BILLING-FR-001..003 & BR-007: Idempotent, transactional SePay webhook processing.
+/// Deduplicates on SePay `id`, matches open invoice by payment `code`/content + exact `transferAmount`,
+/// and routes all mismatches (unknown/underpay/overpay) to `reconciliation_queue`.
+pub fn BillingStore.process_sepay_webhook(
+    mut s: BillingStore,
+    payload: SePayWebhookPayload,
+    now: u64,
+) -> Result<str, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    // BILLING-FR-002: Deduplicate on SePay `id`
+    for ev in s.webhook_events {
+        if ev.external_event_id == payload.id {
+            return .Ok("duplicate")
+        }
+    }
+    if payload.transferType != "in" {
+        s.webhook_events.push(WebhookEventRecord {
+            id: ksocial.kernel.new_uuid_v7(), external_event_id: payload.id, outcome: "ignored_outbound", received_at: now
+        })
+        return .Ok("ignored_outbound")
+    }
+    // Match invoice by `code` or substring inside `content`
+    let matched_idx: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.invoices.len() {
+        let pcode = s.invoices[i].payment_code.clone()
+        if (payload.code != "" && payload.code == pcode) || payload.content.contains(pcode) {
+            matched_idx = .Some(i)
+        }
+        i = i + 1
+    }
+
+    if matched_idx is .None {
+        s.webhook_events.push(WebhookEventRecord {
+            id: ksocial.kernel.new_uuid_v7(), external_event_id: payload.id, outcome: "reconciliation", received_at: now
+        })
+        s.reconciliation_queue.push(ReconciliationItem {
+            id: ksocial.kernel.new_uuid_v7()
+            sepay_event_id: payload.id
+            payment_code: payload.code.clone()
+            expected_amount: 0
+            received_amount: payload.transferAmount
+            reason: "unknown_code"
+            status: "open"
+            resolution_note: ""
+            created_at: now
+        })
+        return .Ok("reconciliation")
+    }
+
+    let idx = matched_idx ?? 0
+    if s.invoices[idx].status != "open" {
+        s.webhook_events.push(WebhookEventRecord {
+            id: ksocial.kernel.new_uuid_v7(), external_event_id: payload.id, outcome: "reconciliation", received_at: now
+        })
+        s.reconciliation_queue.push(ReconciliationItem {
+            id: ksocial.kernel.new_uuid_v7(), sepay_event_id: payload.id,
+            payment_code: s.invoices[idx].payment_code.clone(), expected_amount: s.invoices[idx].amount,
+            received_amount: payload.transferAmount, reason: "invoice_not_open", status: "open", resolution_note: "", created_at: now
+        })
+        return .Ok("reconciliation")
+    }
+
+    if payload.transferAmount != s.invoices[idx].amount {
+        let reason = if payload.transferAmount < s.invoices[idx].amount { "underpayment" } else { "overpayment" }
+        s.webhook_events.push(WebhookEventRecord {
+            id: ksocial.kernel.new_uuid_v7(), external_event_id: payload.id, outcome: "reconciliation", received_at: now
+        })
+        s.reconciliation_queue.push(ReconciliationItem {
+            id: ksocial.kernel.new_uuid_v7(), sepay_event_id: payload.id,
+            payment_code: s.invoices[idx].payment_code.clone(), expected_amount: s.invoices[idx].amount,
+            received_amount: payload.transferAmount, reason, status: "open", resolution_note: "", created_at: now
+        })
+        return .Ok("reconciliation")
+    }
+
+    // Exact match: mark invoice paid, record payment, activate subscription atomically!
+    s.invoices[idx].status = "paid"
+    s.invoices[idx].paid_at = now
+    let tid = s.invoices[idx].tenant_id.clone()
+    let inv_id = s.invoices[idx].id.clone()
+    let sub_id = s.invoices[idx].subscription_id.clone()
+    let cur = s.invoices[idx].currency.clone()
+
+    s.payments.push(Payment {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: tid.clone()
+        invoice_id: inv_id
+        sepay_event_id: payload.id
+        amount: payload.transferAmount
+        currency: cur
+        gateway: payload.gateway.clone()
+        reference_code: payload.referenceCode.clone()
+        status: "paid"
+        paid_at: now
+    })
+
+    let j: u64 = 0
+    while j < s.subscriptions.len() {
+        if s.subscriptions[j].id == sub_id {
+            s.subscriptions[j].status = "active"
+            s.subscriptions[j].current_period_start = now
+            s.subscriptions[j].current_period_end = now + 2592000
+            s.subscriptions[j].updated_at = now
+        }
+        j = j + 1
+    }
+
+    s.webhook_events.push(WebhookEventRecord {
+        id: ksocial.kernel.new_uuid_v7(), external_event_id: payload.id, outcome: "matched", received_at: now
+    })
+    .Ok("matched")
+}
+
+/// BILLING-FR-006: Record a manual bank-transfer refund on a paid payment.
+pub fn BillingStore.record_manual_refund(mut s: BillingStore, payment_id: str) -> Result<Payment, ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.payments.len() {
+        if s.payments[i].id == payment_id {
+            if s.payments[i].status == "refunded" {
+                return .Err(ksocial.kernel.AppError.conflict("already_refunded", "payment already refunded"))
+            }
+            s.payments[i].status = "refunded"
+            let p = s.payments[i]
+            return .Ok(Payment {
+                id: p.id.clone(), tenant_id: p.tenant_id.clone(), invoice_id: p.invoice_id.clone(),
+                sepay_event_id: p.sepay_event_id, amount: p.amount, currency: p.currency.clone(),
+                gateway: p.gateway.clone(), reference_code: p.reference_code.clone(),
+                status: p.status.clone(), paid_at: p.paid_at
+            })
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("payment_not_found", "payment not found"))
+}
+
+/// Background job: expire overdue subscriptions whose period ended without payment.
+pub fn BillingStore.expire_overdue_subscriptions(mut s: BillingStore, now: u64) -> u64 {
+    let expired: u64 = 0
+    let i: u64 = 0
+    while i < s.subscriptions.len() {
+        if (s.subscriptions[i].status == "past_due" || s.subscriptions[i].status == "canceled") && now > s.subscriptions[i].current_period_end {
+            s.subscriptions[i].status = "expired"
+            s.subscriptions[i].updated_at = now
+            expired = expired + 1
+        }
+        i = i + 1
+    }
+    expired
+}
+
+pub fn BillingStore.list_invoices(s: BillingStore, tenant_id: str) -> Vec<Invoice> {
+    let out: Vec<Invoice> = []
+    for inv in s.invoices {
+        if inv.tenant_id == tenant_id { out.push(clone_inv(inv)) }
+    }
+    out
+}
+
+pub fn BillingStore.list_reconciliation(s: BillingStore) -> Vec<ReconciliationItem> {
+    let out: Vec<ReconciliationItem> = []
+    for r in s.reconciliation_queue {
+        out.push(ReconciliationItem {
+            id: r.id.clone(), sepay_event_id: r.sepay_event_id, payment_code: r.payment_code.clone(),
+            expected_amount: r.expected_amount, received_amount: r.received_amount,
+            reason: r.reason.clone(), status: r.status.clone(), resolution_note: r.resolution_note.clone(),
+            created_at: r.created_at
+        })
+    }
+    out
+}
+
+pub fn BillingStore.increment_usage(mut s: BillingStore, tenant_id: str, metric: str, period_key: str, delta: u64) {
+    let i: u64 = 0
+    while i < s.usage_counters.len() {
+        if s.usage_counters[i].tenant_id == tenant_id && s.usage_counters[i].metric == metric && s.usage_counters[i].period_key == period_key {
+            s.usage_counters[i].value = s.usage_counters[i].value + delta
+            return
+        }
+        i = i + 1
+    }
+    s.usage_counters.push(UsageCounter { tenant_id: tenant_id.clone(), metric: metric.clone(), period_key: period_key.clone(), value: delta })
+}
+
+pub fn BillingStore.list_usage(s: BillingStore, tenant_id: str) -> Vec<UsageCounter> {
+    let out: Vec<UsageCounter> = []
+    for u in s.usage_counters {
+        if u.tenant_id == tenant_id {
+            out.push(UsageCounter { tenant_id: u.tenant_id.clone(), metric: u.metric.clone(), period_key: u.period_key.clone(), value: u.value })
+        }
+    }
+    out
+}
+
+test "sepay webhook verifies auth, dedupes by id, activates on exact match, and queues underpayment (BILLING-FR-001..003)" {
+    provide { std.sys.Host } {
+        let bs = BillingStore.new()
+        let cfg = ksocial.platform.load_config()
+        assert verify_sepay_auth(cfg, .Some("Apikey dev-sepay-api-key"), .None, "{}")
+        assert !verify_sepay_auth(cfg, .Some("Apikey wrong"), .None, "{}")
+
+        let sub_res = bs.subscribe("t1", "pro", 100)
+        let pay_code = match sub_res {
+            .Ok((_, inv_opt)) => if inv_opt is .Some(inv) { inv.payment_code } else { "" }
+            .Err(_) => ""
+        }
+        assert pay_code.starts_with("KSOC")
+
+        // Underpayment goes to reconciliation queue, never silently accepted!
+        let under = SePayWebhookPayload {
+            id: 1001, gateway: "VCB", transactionDate: "2026-12-27 10:00:00", accountNumber: "123",
+            subAccount: "", code: pay_code.clone(), content: "Pay ${pay_code}", transferType: "in",
+            description: "", transferAmount: 100000, accumulated: 100000, referenceCode: "REF1"
+        }
+        let r1 = bs.process_sepay_webhook(under, 110)
+        assert (match r1 { .Ok(o) => o == "reconciliation", .Err(_) => false })
+        assert bs.list_reconciliation().len() == 1
+
+        // Exact amount activates subscription
+        let exact = SePayWebhookPayload {
+            id: 1002, gateway: "VCB", transactionDate: "2026-12-27 10:05:00", accountNumber: "123",
+            subAccount: "", code: pay_code.clone(), content: "Pay ${pay_code}", transferType: "in",
+            description: "", transferAmount: 499000, accumulated: 599000, referenceCode: "REF2"
+        }
+        let r2 = bs.process_sepay_webhook(exact, 120)
+        assert (match r2 { .Ok(o) => o == "matched", .Err(_) => false })
+        let sub_after = bs.get_subscription("t1")
+        assert (match sub_after { .Some(sub) => sub.status == "active", .None => false })
+
+        // Duplicate SePay ID is idempotently ignored
+        let dup = SePayWebhookPayload {
+            id: 1002, gateway: "VCB", transactionDate: "2026-12-27 10:05:00", accountNumber: "123",
+            subAccount: "", code: pay_code, content: "", transferType: "in",
+            description: "", transferAmount: 499000, accumulated: 599000, referenceCode: "REF2"
+        }
+        let r3 = bs.process_sepay_webhook(dup, 125)
+        assert (match r3 { .Ok(o) => o == "duplicate", .Err(_) => false })
+    }
+}

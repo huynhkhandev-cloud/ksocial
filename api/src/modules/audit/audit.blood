@@ -1,0 +1,101 @@
+namespace ksocial.audit
+
+/// Cross-domain append-only audit log entry (NFR-SEC-005).
+/// No update or delete methods are exposed on `AuditStore`.
+@derive(std.Json)
+pub struct AuditLogEntry {
+    id: str
+    at: u64
+    tenant_id: str
+    actor_id: str
+    action: str
+    resource_type: str
+    resource_id: str
+    result: str
+    reason: str
+    correlation_id: str
+    ip_hash: str
+    detail: str
+}
+
+pub struct AuditStore {
+    entries: Vec<AuditLogEntry>
+}
+
+pub fn AuditStore.new() -> AuditStore {
+    AuditStore { entries: [] }
+}
+
+fn clone_entry(e: AuditLogEntry) -> AuditLogEntry {
+    AuditLogEntry {
+        id: e.id.clone(), at: e.at, tenant_id: e.tenant_id.clone(), actor_id: e.actor_id.clone(),
+        action: e.action.clone(), resource_type: e.resource_type.clone(), resource_id: e.resource_id.clone(),
+        result: e.result.clone(), reason: e.reason.clone(), correlation_id: e.correlation_id.clone(),
+        ip_hash: e.ip_hash.clone(), detail: e.detail.clone()
+    }
+}
+
+/// Append an immutable audit event with automatic sensitive-data redaction (T-SEC-001).
+pub fn AuditStore.append(
+    mut s: AuditStore,
+    tenant_id: str,
+    actor_id: str,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    result: str,
+    reason: str,
+    correlation_id: str,
+    ip_hash: str,
+    detail: str,
+    now: u64,
+) needs { std.sys.Clock, std.sys.Random } {
+    s.entries.push(AuditLogEntry {
+        id: ksocial.kernel.new_uuid_v7()
+        at: now
+        tenant_id: tenant_id.clone()
+        actor_id: actor_id.clone()
+        action: action.clone()
+        resource_type: resource_type.clone()
+        resource_id: resource_id.clone()
+        result: result.clone()
+        reason: reason.clone()
+        correlation_id: correlation_id.clone()
+        ip_hash: ip_hash.clone()
+        detail: ksocial.platform.redact_sensitive(detail)
+    })
+}
+
+pub fn AuditStore.list_for_tenant(s: AuditStore, tenant_id: str, limit: u64) -> Vec<AuditLogEntry> {
+    let out: Vec<AuditLogEntry> = []
+    let i: u64 = s.entries.len()
+    while i > 0 && out.len() < limit {
+        i = i - 1
+        if s.entries[i].tenant_id == tenant_id {
+            out.push(clone_entry(s.entries[i]))
+        }
+    }
+    out
+}
+
+pub fn AuditStore.list_all(s: AuditStore, limit: u64) -> Vec<AuditLogEntry> {
+    let out: Vec<AuditLogEntry> = []
+    let i: u64 = s.entries.len()
+    while i > 0 && out.len() < limit {
+        i = i - 1
+        out.push(clone_entry(s.entries[i]))
+    }
+    out
+}
+
+test "audit store is append-only, tenant-scoped, and redacts sensitive detail" {
+    provide { std.sys.Host } {
+        let a = AuditStore.new()
+        a.append("t1", "u1", "org.sso.provider.created", "org_idp", "idp1", "succeeded", "", "cor1", "ip", "client_secret=leak", 100)
+        a.append("t2", "u2", "billing.plan.updated", "plan", "p1", "succeeded", "", "cor2", "ip", "pro plan", 101)
+        let t1_logs = a.list_for_tenant("t1", 10)
+        assert t1_logs.len() == 1
+        assert !t1_logs[0].detail.contains("leak")
+        assert t1_logs[0].detail == "[REDACTED]"
+    }
+}

@@ -1,0 +1,147 @@
+namespace ksocial.platform_admin
+
+@derive(std.Json)
+pub struct FeatureFlag {
+    key: str
+    enabled: bool
+    description: str
+    rollout_percent: u32
+    updated_by: str
+    updated_at: u64
+}
+
+/// Time-boxed, dual-approved support grant for platform admin access to a tenant (BR-006).
+@derive(std.Json)
+pub struct SupportGrant {
+    id: str
+    tenant_id: str
+    platform_admin_id: str
+    approved_by_user_id: str
+    reason: str
+    expires_at: u64
+    revoked_at: u64
+    created_at: u64
+}
+
+pub struct PlatformAdminStore {
+    flags: Vec<FeatureFlag>
+    support_grants: Vec<SupportGrant>
+}
+
+pub fn PlatformAdminStore.new() -> PlatformAdminStore {
+    PlatformAdminStore {
+        flags: [
+            FeatureFlag { key: "ai.rag.enabled", enabled: true, description: "Enable permission-filtered AI RAG", rollout_percent: 100, updated_by: "system", updated_at: 0 },
+            FeatureFlag { key: "org.sso.jit", enabled: true, description: "Allow organizations to enable JIT SSO", rollout_percent: 100, updated_by: "system", updated_at: 0 },
+        ]
+        support_grants: []
+    }
+}
+
+pub fn PlatformAdminStore.upsert_flag(
+    mut s: PlatformAdminStore,
+    key: str,
+    enabled: bool,
+    description: str,
+    rollout_percent: u32,
+    actor_id: str,
+    now: u64,
+) -> Result<FeatureFlag, ksocial.kernel.AppError> {
+    if key.trim() == "" || rollout_percent > 100 {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_flag", "flag key required and rollout_percent must be 0..100"))
+    }
+    let i: u64 = 0
+    while i < s.flags.len() {
+        if s.flags[i].key == key {
+            s.flags[i].enabled = enabled
+            s.flags[i].description = description.clone()
+            s.flags[i].rollout_percent = rollout_percent
+            s.flags[i].updated_by = actor_id.clone()
+            s.flags[i].updated_at = now
+            return .Ok(FeatureFlag {
+                key: key.clone(), enabled, description: description.clone(),
+                rollout_percent, updated_by: actor_id.clone(), updated_at: now
+            })
+        }
+        i = i + 1
+    }
+    s.flags.push(FeatureFlag {
+        key: key.clone(), enabled, description: description.clone(),
+        rollout_percent, updated_by: actor_id.clone(), updated_at: now
+    })
+    .Ok(FeatureFlag {
+        key: key.clone(), enabled, description: description.clone(),
+        rollout_percent, updated_by: actor_id.clone(), updated_at: now
+    })
+}
+
+pub fn PlatformAdminStore.list_flags(s: PlatformAdminStore) -> Vec<FeatureFlag> {
+    let out: Vec<FeatureFlag> = []
+    for f in s.flags {
+        out.push(FeatureFlag {
+            key: f.key.clone(), enabled: f.enabled, description: f.description.clone(),
+            rollout_percent: f.rollout_percent, updated_by: f.updated_by.clone(), updated_at: f.updated_at
+        })
+    }
+    out
+}
+
+/// Create a time-boxed support grant (max 24h, requires dual approval — BR-006, AUTH-LINK-005).
+pub fn PlatformAdminStore.create_support_grant(
+    mut s: PlatformAdminStore,
+    tenant_id: str,
+    platform_admin_id: str,
+    approved_by_user_id: str,
+    reason: str,
+    duration_seconds: u64,
+    now: u64,
+) -> Result<SupportGrant, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if platform_admin_id == approved_by_user_id {
+        return .Err(ksocial.kernel.AppError.forbidden("dual_approval_required", "support grants require a second approver"))
+    }
+    if duration_seconds == 0 || duration_seconds > 86400 {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_duration", "support grant duration must be 1..86400 seconds"))
+    }
+    if reason.trim() == "" {
+        return .Err(ksocial.kernel.AppError.bad_request("reason_required", "audit reason is required"))
+    }
+    let g = SupportGrant {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: tenant_id.clone()
+        platform_admin_id: platform_admin_id.clone()
+        approved_by_user_id: approved_by_user_id.clone()
+        reason: reason.trim()
+        expires_at: now + duration_seconds
+        revoked_at: 0
+        created_at: now
+    }
+    let out = SupportGrant {
+        id: g.id.clone(), tenant_id: g.tenant_id.clone(), platform_admin_id: g.platform_admin_id.clone(),
+        approved_by_user_id: g.approved_by_user_id.clone(), reason: g.reason.clone(),
+        expires_at: g.expires_at, revoked_at: 0, created_at: now
+    }
+    s.support_grants.push(g)
+    .Ok(out)
+}
+
+pub fn PlatformAdminStore.has_active_support_grant(s: PlatformAdminStore, tenant_id: str, platform_admin_id: str, now: u64) -> bool {
+    for g in s.support_grants {
+        if g.tenant_id == tenant_id && g.platform_admin_id == platform_admin_id && g.revoked_at == 0 && now < g.expires_at {
+            return true
+        }
+    }
+    false
+}
+
+test "platform admin flags and dual-approved time-boxed support grants work" {
+    provide { std.sys.Host } {
+        let pa = PlatformAdminStore.new()
+        assert pa.upsert_flag("billing.sepay", true, "Enable SePay", 100, "adm1", 100) is .Ok(_)
+        // Self-approval denied
+        assert pa.create_support_grant("t1", "adm1", "adm1", "ticket #1", 3600, 100) is .Err(_)
+        // Dual approval succeeds and expires after TTL
+        assert pa.create_support_grant("t1", "adm1", "adm2", "ticket #1", 3600, 100) is .Ok(_)
+        assert pa.has_active_support_grant("t1", "adm1", 200)
+        assert !pa.has_active_support_grant("t1", "adm1", 4000)
+    }
+}
