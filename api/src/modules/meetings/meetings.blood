@@ -203,6 +203,9 @@ pub fn MeetingsStore.join_meeting(
                 })
             }
             let exp = now + 900
+            if cfg.sfu_api_secret == "" {
+                return .Err(ksocial.kernel.AppError.internal("SFU signing secret is not configured"))
+            }
             let key_res = try jwt.SigningKey.hs256(std.bytes.of_str(cfg.sfu_api_secret))
             let sk = match key_res {
                 .Ok(k) => k
@@ -345,7 +348,7 @@ pub fn MeetingsStore.rsvp(mut s: MeetingsStore, ctx: ksocial.kernel.TenantContex
 test "meeting lifecycle transitions scheduled -> live -> ended and mints verifiable sfu token" {
     provide { std.sys.Host } {
         let ms = MeetingsStore.new()
-        let cfg = ksocial.platform.load_config()
+        let cfg = ksocial.platform.test_config()
         let ctx = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u1", role: "owner", correlation_id: "c1" }
         let m_res = ms.schedule_meeting(ctx, "Sprint Review", "Weekly sync", 1000, 4600, ["u2"], true, 900)
         let mid = match m_res { .Ok(m) => m.id, .Err(_) => "" }

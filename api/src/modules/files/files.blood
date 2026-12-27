@@ -75,6 +75,9 @@ pub fn FilesStore.request_upload(
     size_bytes: u64,
     now: u64,
 ) -> Result<PresignedUpload, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if cfg.s3_signing_secret == "" {
+        return .Err(ksocial.kernel.AppError.internal("object storage signing secret is not configured"))
+    }
     if filename.trim() == "" || filename.contains("..") || filename.contains("/") || filename.contains("\\") {
         return .Err(ksocial.kernel.AppError.bad_request("invalid_filename", "invalid file name"))
     }
@@ -167,6 +170,9 @@ pub fn FilesStore.download_url(
             if f.scan_status == "infected" {
                 return .Err(ksocial.kernel.AppError.forbidden("file_quarantined", "file failed security scan"))
             }
+            if cfg.s3_signing_secret == "" {
+                return .Err(ksocial.kernel.AppError.internal("object storage signing secret is not configured"))
+            }
             let exp = now + 300
             return .Ok(PresignedDownload {
                 file_id: f.id.clone()
@@ -208,7 +214,7 @@ pub fn FilesStore.delete_file(mut s: FilesStore, ctx: ksocial.kernel.TenantConte
 test "files enforce tenant isolation, presigned urls, and quarantine infected uploads" {
     provide { std.sys.Host } {
         let fs = FilesStore.new()
-        let cfg = ksocial.platform.load_config()
+        let cfg = ksocial.platform.test_config()
         let ctx1 = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u1", role: "member", correlation_id: "c1" }
         let ctx2 = ksocial.kernel.TenantContext { tenant_id: "t2", user_id: "u2", role: "member", correlation_id: "c2" }
         let up = fs.request_upload(cfg, ctx1, "spec.pdf", "application/pdf", 1024, 100)

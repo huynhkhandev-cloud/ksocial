@@ -66,6 +66,7 @@ pub fn create_session(
     user_agent: str,
     now: u64,
 ) -> Option<IssuedSession> needs { std.sys.Clock, std.sys.Random } {
+    if cfg.session_signing_key == "" { return .None }
     let sess_tok = ksocial.kernel.random_urlsafe(32)
     let ref_tok = ksocial.kernel.random_urlsafe(32)
     if sess_tok == "" || ref_tok == "" { return .None }
@@ -386,6 +387,9 @@ pub fn start_oidc_flow(
     ua: str,
     correlation_id: str,
 ) -> Result<StartedOidc, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if cfg.master_encryption_key == "" {
+        return .Err(ksocial.kernel.AppError.internal("master encryption key is not configured"))
+    }
     if !return_to_is_safe(return_to) {
         return .Err(ksocial.kernel.AppError.bad_request("invalid_return_to", "return_to must be a same-site path"))
     }
@@ -691,7 +695,7 @@ test "full register -> verify -> login -> reset password -> throttle lifecycle (
     provide { std.sys.Host } {
         let store = IdentityStore.empty()
         let outbox = ksocial.platform.OutboxStore.new()
-        let cfg = ksocial.platform.load_config()
+        let cfg = ksocial.platform.test_config()
         cfg.require_email_verification = true
 
         let reg = register_with_password(mut store, mut outbox, cfg, "Alice@Example.com", "correct horse battery staple", "Alice", "ip1", "ua", "cor1")
@@ -728,7 +732,7 @@ test "full oidc callback login with fake ed25519 issuer and no email auto-merge 
         http.ClientStubCtrl.on_get("/oidc/jwks", 200, jwks_json)
 
         let store = IdentityStore.empty()
-        let cfg = ksocial.platform.load_config()
+        let cfg = ksocial.platform.test_config()
         let started = start_oidc_flow(mut store, cfg, "login", "kauth", "", "", "https://auth.kwork.io.vn/oidc/auth", "cid-1", "http://localhost:8080/v1/auth/providers/kauth/callback", "/inbox", "ip1", "ua", "cor1")
         assert started is .Ok(_)
         let st = match started {

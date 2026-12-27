@@ -1,7 +1,8 @@
 namespace ksocial.platform
 
 /// Runtime backend configuration loaded from environment variables (12-factor).
-/// Secrets are never logged or returned in API responses (NFR-SEC-002).
+/// Fail-closed by default: when `APP_ENV` is unset, it defaults to `"production"` and NO
+/// development fallback secrets are populated (NFR-SEC-002).
 pub struct AppConfig {
     api_public_url: str
     app_public_url: str
@@ -33,10 +34,26 @@ pub struct AppConfig {
 }
 
 fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
-    std.sys.Env.var(name) ?? fallback.clone()
+    let v = std.sys.Env.var(name) ?? ""
+    if v == "" { return fallback.clone() }
+    v
 }
 
+fn is_non_prod_env(env: str) -> bool {
+    env == "local" || env == "test"
+}
+
+fn secret_env(name: str, env: str, dev_fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v != "" { return v }
+    if is_non_prod_env(env) { return dev_fallback.clone() }
+    ""
+}
+
+/// Load configuration from environment variables.
+/// `APP_ENV` defaults to `"production"` (fail-closed) so forgetting to set it never bypasses secret checks.
 pub fn load_config() -> AppConfig needs { std.sys.Env } {
+    let env = env_or("APP_ENV", "production")
     let raw_origins = env_or("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:5174,http://127.0.0.1:5173,http://127.0.0.1:5174,http://localhost:8080")
     let origins: Vec<str> = []
     for o in raw_origins.split(",") {
@@ -48,8 +65,8 @@ pub fn load_config() -> AppConfig needs { std.sys.Env } {
         app_public_url: env_or("APP_PUBLIC_URL", "http://localhost:5173")
         database_url: env_or("DATABASE_URL", "")
         master_key_id: env_or("MASTER_KEY_ID", "k1")
-        master_encryption_key: env_or("MASTER_ENCRYPTION_KEY", "dev-only-master-key-change-in-production-32b")
-        session_signing_key: env_or("SESSION_SIGNING_KEY", "dev-only-session-signing-key-change-in-prod-32b")
+        master_encryption_key: secret_env("MASTER_ENCRYPTION_KEY", env, "dev-only-master-key-change-in-production-32b")
+        session_signing_key: secret_env("SESSION_SIGNING_KEY", env, "dev-only-session-signing-key-change-in-prod-32b")
         registration_open: env_or("REGISTRATION_OPEN", "true") == "true"
         require_email_verification: env_or("REQUIRE_EMAIL_VERIFICATION", "false") == "true"
         google_client_id: env_or("GOOGLE_CLIENT_ID", "")
@@ -59,41 +76,131 @@ pub fn load_config() -> AppConfig needs { std.sys.Env } {
         cloudflare_account_id: env_or("CLOUDFLARE_ACCOUNT_ID", "")
         cloudflare_email_token: env_or("CLOUDFLARE_EMAIL_API_TOKEN", "")
         mail_from: env_or("MAIL_FROM", "no-reply@ksocial.local")
-        sepay_webhook_api_key: env_or("SEPAY_WEBHOOK_API_KEY", "dev-sepay-api-key")
-        sepay_webhook_hmac_secret: env_or("SEPAY_WEBHOOK_HMAC_SECRET", "dev-sepay-hmac-secret")
+        sepay_webhook_api_key: secret_env("SEPAY_WEBHOOK_API_KEY", env, "dev-sepay-api-key")
+        sepay_webhook_hmac_secret: secret_env("SEPAY_WEBHOOK_HMAC_SECRET", env, "dev-sepay-hmac-secret-32-bytes-minimum")
         sfu_url: env_or("SFU_URL", "wss://sfu.ksocial.local")
-        sfu_api_key: env_or("SFU_API_KEY", "dev-sfu-key")
-        sfu_api_secret: env_or("SFU_API_SECRET", "dev-sfu-secret-32-bytes-minimum!!")
+        sfu_api_key: secret_env("SFU_API_KEY", env, "dev-sfu-key")
+        sfu_api_secret: secret_env("SFU_API_SECRET", env, "dev-sfu-secret-32-bytes-minimum!!")
         s3_endpoint: env_or("S3_ENDPOINT", "https://storage.ksocial.local")
         s3_bucket: env_or("S3_BUCKET", "ksocial-files")
-        s3_signing_secret: env_or("S3_SIGNING_SECRET", "dev-s3-signing-secret")
+        s3_signing_secret: secret_env("S3_SIGNING_SECRET", env, "dev-s3-signing-secret-32-bytes-min!")
         ai_default_base_url: env_or("AI_DEFAULT_BASE_URL", "https://api.openai.com/v1")
         ai_default_api_key: env_or("AI_DEFAULT_API_KEY", "")
         allowed_origins: origins
-        environment: env_or("APP_ENV", "local")
+        environment: env
     }
 }
 
-/// Fail-fast validation for production environments (docs/15-devops/devops-and-operations.md).
+/// Deterministic test environment patch enabling `APP_ENV=test` for isolated test scopes.
+pub fn test_env_patch() -> std.sys.EnvPatch fails { std.Malformed } {
+    std.sys.EnvPatch.new().set("APP_ENV", "test")?
+}
+
+/// Deterministic test config helper (never used in production runtime).
+pub fn test_config() -> AppConfig {
+    AppConfig {
+        api_public_url: "http://localhost:8080"
+        app_public_url: "http://localhost:5173"
+        database_url: ""
+        master_key_id: "k1"
+        master_encryption_key: "dev-only-master-key-change-in-production-32b"
+        session_signing_key: "dev-only-session-signing-key-change-in-prod-32b"
+        registration_open: true
+        require_email_verification: false
+        google_client_id: ""
+        google_client_secret: ""
+        kauth_client_id: ""
+        kauth_client_secret: ""
+        cloudflare_account_id: ""
+        cloudflare_email_token: ""
+        mail_from: "no-reply@ksocial.local"
+        sepay_webhook_api_key: "dev-sepay-api-key"
+        sepay_webhook_hmac_secret: "dev-sepay-hmac-secret-32-bytes-minimum"
+        sfu_url: "wss://sfu.ksocial.local"
+        sfu_api_key: "dev-sfu-key"
+        sfu_api_secret: "dev-sfu-secret-32-bytes-minimum!!"
+        s3_endpoint: "https://storage.ksocial.local"
+        s3_bucket: "ksocial-files"
+        s3_signing_secret: "dev-s3-signing-secret-32-bytes-min!"
+        ai_default_base_url: "https://api.openai.com/v1"
+        ai_default_api_key: ""
+        allowed_origins: ["http://localhost:5173", "http://localhost:5174", "http://127.0.0.1:5173", "http://127.0.0.1:5174", "http://localhost:8080"]
+        environment: "test"
+    }
+}
+
+fn secret_is_weak(val: str, min_len: u64) -> bool {
+    if val.len() < min_len { return true }
+    let low = ksocial.identity.normalize_email(val)
+    low.starts_with("dev-") || low.starts_with("dev_") || low.contains("change-in-prod")
+}
+
+/// Fail-fast validation for all non-local/non-test environments (`production`, `staging`, or unset `APP_ENV`).
+/// Refuses to start if ANY cryptographic, webhook, storage, SFU, or database secret is missing or uses a dev default.
 pub fn validate_production_config(cfg: AppConfig) -> Option<str> {
-    if cfg.environment != "production" { return .None }
-    if cfg.master_encryption_key.starts_with("dev-only-") || cfg.master_encryption_key.len() < 32 {
-        return .Some("MASTER_ENCRYPTION_KEY must be set (>= 32 chars) in production")
+    if cfg.environment != "production" && cfg.environment != "staging" && cfg.environment != "local" && cfg.environment != "test" {
+        return .Some("APP_ENV must be one of production, staging, local, or test")
     }
-    if cfg.session_signing_key.starts_with("dev-only-") || cfg.session_signing_key.len() < 32 {
-        return .Some("SESSION_SIGNING_KEY must be set (>= 32 chars) in production")
-    }
+    if is_non_prod_env(cfg.environment) { return .None }
     if cfg.database_url == "" {
-        return .Some("DATABASE_URL is required in production")
+        return .Some("DATABASE_URL is required in ${cfg.environment}")
+    }
+    if secret_is_weak(cfg.master_encryption_key, 32) {
+        return .Some("MASTER_ENCRYPTION_KEY must be set (>= 32 chars, non-dev) in ${cfg.environment}")
+    }
+    if secret_is_weak(cfg.session_signing_key, 32) {
+        return .Some("SESSION_SIGNING_KEY must be set (>= 32 chars, non-dev) in ${cfg.environment}")
+    }
+    if secret_is_weak(cfg.sepay_webhook_api_key, 16) {
+        return .Some("SEPAY_WEBHOOK_API_KEY must be set (>= 16 chars, non-dev) in ${cfg.environment}")
+    }
+    if secret_is_weak(cfg.sepay_webhook_hmac_secret, 32) {
+        return .Some("SEPAY_WEBHOOK_HMAC_SECRET must be set (>= 32 chars, non-dev) in ${cfg.environment}")
+    }
+    if secret_is_weak(cfg.s3_signing_secret, 32) {
+        return .Some("S3_SIGNING_SECRET must be set (>= 32 chars, non-dev) in ${cfg.environment}")
+    }
+    if secret_is_weak(cfg.sfu_api_key, 8) {
+        return .Some("SFU_API_KEY must be set (>= 8 chars, non-dev) in ${cfg.environment}")
+    }
+    if secret_is_weak(cfg.sfu_api_secret, 32) {
+        return .Some("SFU_API_SECRET must be set (>= 32 chars, non-dev) in ${cfg.environment}")
     }
     .None
 }
 
-test "production config rejects default dev secrets" {
-    provide { std.sys.Host } {
+test "unset APP_ENV defaults to production with empty secrets and fails validation" {
+    provide { std.sys.Env.Empty } {
         let cfg = load_config()
-        assert validate_production_config(cfg) is .None
-        cfg.environment = "production"
+        assert cfg.environment == "production"
+        assert cfg.master_encryption_key == ""
+        assert cfg.session_signing_key == ""
+        assert cfg.sepay_webhook_api_key == ""
+        assert cfg.sepay_webhook_hmac_secret == ""
+        assert cfg.s3_signing_secret == ""
+        assert cfg.sfu_api_secret == ""
         assert validate_production_config(cfg) is .Some(_)
     }
+}
+
+test "production config rejects every dev default secret including sepay, s3, and sfu" {
+    let cfg = test_config()
+    assert validate_production_config(cfg) is .None
+    cfg.environment = "production"
+    cfg.database_url = "postgres://u:p@127.0.0.1:5432/ksocial"
+    cfg.master_encryption_key = "prod-master-key-0123456789abcdef0123456789"
+    cfg.session_signing_key = "prod-session-key-0123456789abcdef012345678"
+    // Still fails because dev-sepay-api-key is rejected!
+    assert validate_production_config(cfg) is .Some(_)
+    cfg.sepay_webhook_api_key = "prod-sepay-api-key-9876543210"
+    assert validate_production_config(cfg) is .Some(_)
+    cfg.sepay_webhook_hmac_secret = "prod-sepay-hmac-secret-0123456789abcdef"
+    assert validate_production_config(cfg) is .Some(_)
+    cfg.s3_signing_secret = "prod-s3-signing-secret-0123456789abcdef"
+    assert validate_production_config(cfg) is .Some(_)
+    cfg.sfu_api_key = "prod-sfu-key"
+    assert validate_production_config(cfg) is .Some(_)
+    cfg.sfu_api_secret = "prod-sfu-secret-0123456789abcdef0123456"
+    // Now all production secrets are strong and non-dev
+    assert validate_production_config(cfg) is .None
 }

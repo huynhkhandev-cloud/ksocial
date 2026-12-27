@@ -539,7 +539,7 @@ pub fn BillingStore.list_usage(s: BillingStore, tenant_id: str) -> Vec<UsageCoun
 test "sepay webhook verifies auth, dedupes by id, activates on exact match, and queues underpayment (BILLING-FR-001..003)" {
     provide { std.sys.Host } {
         let bs = BillingStore.new()
-        let cfg = ksocial.platform.load_config()
+        let cfg = ksocial.platform.test_config()
         assert verify_sepay_auth(cfg, .Some("Apikey dev-sepay-api-key"), .None, "{}")
         assert !verify_sepay_auth(cfg, .Some("Apikey wrong"), .None, "{}")
 

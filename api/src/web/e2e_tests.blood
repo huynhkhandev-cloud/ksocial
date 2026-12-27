@@ -21,7 +21,7 @@ fn body_text(res: http.Response) -> str {
 }
 
 test "e2e csrf origin guard and correlation id echo" {
-    provide { std.sys.Host, http.Client.Stub(.empty()), App.Ksocial } {
+    provide { std.sys.Host, std.sys.Env.Overlay(ksocial.platform.test_env_patch()?), http.Client.Stub(.empty()), App.Ksocial } {
         let evil = http.call(.Post, "/v1/auth/discover", "Content-Type: application/json\r\nOrigin: https://evil.example\r\n", r#"{"email":"a@example.com"}"#)
         assert evil.status == 403
         assert evil.header("X-Correlation-Id") is .Some(_)
@@ -33,7 +33,7 @@ test "e2e csrf origin guard and correlation id echo" {
 }
 
 test "e2e account security: sessions, identities, password change, security activity, profiles" {
-    provide { std.sys.Host, http.Client.Stub(.empty()), App.Ksocial } {
+    provide { std.sys.Host, std.sys.Env.Overlay(ksocial.platform.test_env_patch()?), http.Client.Stub(.empty()), App.Ksocial } {
         let cookie = register_and_login("sec@example.com", "correct horse battery staple", "Sec User")
         let idents = http.call(.Get, "/v1/me/identities", auth_json(cookie))
         assert idents.status == 200 && body_text(idents).contains("\"has_password\":true")
@@ -57,7 +57,7 @@ test "e2e account security: sessions, identities, password change, security acti
 }
 
 test "e2e multi-tenancy isolation, invitations, org sso, rbac, messaging, meetings, files, search, ai, and sepay billing" {
-    provide { std.sys.Host, http.Client.Stub(.empty()), App.Ksocial } {
+    provide { std.sys.Host, std.sys.Env.Overlay(ksocial.platform.test_env_patch()?), http.Client.Stub(.empty()), App.Ksocial } {
         let owner_c = register_and_login("owner@acme.example", "owner strong passphrase 1", "Owner")
         let bob_c = register_and_login("bob@acme.example", "bob strong passphrase 222", "Bob")
         let stranger_c = register_and_login("stranger@other.example", "stranger strong passphrase", "Stranger")

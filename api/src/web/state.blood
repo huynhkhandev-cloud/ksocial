@@ -178,7 +178,7 @@ test "maintenance jobs relay outbox via cloudflare stub" {
     provide { std.sys.Host, http.Client.Stub(.empty()) } {
         http.ClientStubCtrl.on_post("/client/v4/accounts/acc1/email/sending/send", 200, r#"{"success":true}"#)
         let st = BackendState.empty()
-        let cfg = ksocial.platform.load_config()
+        let cfg = ksocial.platform.test_config()
         cfg.cloudflare_account_id = "acc1"
         cfg.cloudflare_email_token = "tok1"
         let mail = ksocial.mail.verification_email("u@example.com", "no-reply@example.com", "https://app/v")

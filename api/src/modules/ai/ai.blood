@@ -504,7 +504,7 @@ test "ai rag enforces caller permissions (BR-009) and reserves/reconciles quota 
     provide { std.sys.Host, http.Client.Stub(.empty()) } {
         let ai = AiStore.new()
         let ms = ksocial.messaging.MessagingStore.new()
-        let cfg = ksocial.platform.load_config()
+        let cfg = ksocial.platform.test_config()
         let ctx_u1 = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u1", role: "member", correlation_id: "c1" }
         let ctx_u2 = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u2", role: "member", correlation_id: "c2" }
 
