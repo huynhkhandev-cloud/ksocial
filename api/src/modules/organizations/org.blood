@@ -535,10 +535,10 @@ pub fn OrganizationStore.create_idp(
     jwks_uri: str,
     jit_enabled: bool,
     now: u64,
-) -> Result<OrganizationIdpView, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
-    // AUTH-SSO-004 / T-SSO-003: SSRF protection on all IdP URLs
-    if !ksocial.identity.is_safe_oidc_url(issuer) || !ksocial.identity.is_safe_oidc_url(auth_endpoint) || !ksocial.identity.is_safe_oidc_url(token_endpoint) || !ksocial.identity.is_safe_oidc_url(jwks_uri) {
-        return .Err(ksocial.kernel.AppError.bad_request("unsafe_issuer_url", "IdP URLs must be public HTTPS endpoints"))
+) -> Result<OrganizationIdpView, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    // AUTH-SSO-004 / T-SSO-003: DNS-resolved SSRF protection on all org-supplied IdP URLs
+    if !ksocial.identity.is_safe_oidc_url_resolved(issuer) || !ksocial.identity.is_safe_oidc_url_resolved(auth_endpoint) || !ksocial.identity.is_safe_oidc_url_resolved(token_endpoint) || !ksocial.identity.is_safe_oidc_url_resolved(jwks_uri) {
+        return .Err(ksocial.kernel.AppError.bad_request("unsafe_issuer_url", "IdP URLs must be public HTTPS domains resolving to public IPs"))
     }
     if client_id.trim() == "" || client_secret.trim() == "" {
         return .Err(ksocial.kernel.AppError.bad_request("invalid_idp_config", "client_id and client_secret are required"))
@@ -693,6 +693,9 @@ pub fn OrganizationStore.list_domains(s: OrganizationStore, tenant_id: str) -> V
 
 test "org lifecycle enforces last-owner, invitation email match, domain-only discovery, ssrf, and sso policy (T-SSO-001..003, T-AZ-001)" {
     provide { std.sys.Host } {
+        provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("acme.okta.com", ["54.210.10.20"])
+        std.sys.DnsTable.set("127.0.0.1.nip.io", ["127.0.0.1"])
         let s = OrganizationStore.new()
         let cfg = ksocial.platform.test_config()
         let org_res = s.create_organization("u_owner", "acme", "Acme Corp", 100)
@@ -713,8 +716,10 @@ test "org lifecycle enforces last-owner, invitation email match, domain-only dis
         assert s.accept_invitation(inv_tok, "u_other", "evil@acme.example", true, 120) is .Err(_)
         assert s.accept_invitation(inv_tok, "u_bob", "bob@acme.example", true, 120) is .Ok(_)
 
-        // SSRF URL blocked for org IdP (T-SSO-003)
-        assert s.create_idp(cfg, org_id, "acme", "Bad", "https://169.254.169.254/oidc", "cid", "sec-1234", "https://169.254.169.254/a", "https://169.254.169.254/t", "https://169.254.169.254/j", false, 150) is .Err(_)
+        // SSRF URL blocked for org IdP (T-SSO-003): metadata IP, hex IP, and nip.io resolving to loopback
+        assert s.create_idp(cfg, org_id, "acme", "Bad1", "https://169.254.169.254/oidc", "cid", "sec-1234", "https://169.254.169.254/a", "https://169.254.169.254/t", "https://169.254.169.254/j", false, 150) is .Err(_)
+        assert s.create_idp(cfg, org_id, "acme", "Bad2", "https://0x7f.0.0.1/oidc", "cid", "sec-1234", "https://0x7f.0.0.1/a", "https://0x7f.0.0.1/t", "https://0x7f.0.0.1/j", false, 150) is .Err(_)
+        assert s.create_idp(cfg, org_id, "acme", "Bad3", "https://127.0.0.1.nip.io/oidc", "cid", "sec-1234", "https://127.0.0.1.nip.io/a", "https://127.0.0.1.nip.io/t", "https://127.0.0.1.nip.io/j", false, 150) is .Err(_)
 
         // Valid IdP requires test before activation; secret never leaked
         let idp_res = s.create_idp(cfg, org_id, "acme", "Okta", "https://acme.okta.com", "cid", "super-secret-9876", "https://acme.okta.com/auth", "https://acme.okta.com/token", "https://acme.okta.com/jwks", false, 150)
@@ -748,5 +753,6 @@ test "org lifecycle enforces last-owner, invitation email match, domain-only dis
         }
         assert s.check_sso_policy(org_id, "member", pwd_sess) is .Err(_)
         assert s.check_sso_policy(org_id, "owner", pwd_sess) is .Ok(_)
+        }
     }
 }

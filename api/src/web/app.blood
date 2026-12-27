@@ -14,7 +14,7 @@ fn is_state_changing(m: http.Method) -> bool {
 }
 
 /// Complete KSocial modular-monolith HTTP application (docs/06-backend/backend-architecture.md).
-layer App.Ksocial: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+layer App.Ksocial: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client } {
     let state: std.sync.Shared<std.sync.Mutex<BackendState>> = std.sync.Shared.new_mutex<BackendState>(BackendState.empty())
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {

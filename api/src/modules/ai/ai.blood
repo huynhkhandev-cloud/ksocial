@@ -171,9 +171,9 @@ pub fn AiStore.upsert_provider(
     api_key: str,
     status: str,
     now: u64,
-) -> Result<AiProviderView, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
-    if !ksocial.identity.is_safe_oidc_url(base_url) {
-        return .Err(ksocial.kernel.AppError.bad_request("unsafe_provider_url", "AI provider base_url must be a public HTTPS URL"))
+) -> Result<AiProviderView, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random, std.sys.Dns } {
+    if !ksocial.identity.is_safe_oidc_url_resolved(base_url) {
+        return .Err(ksocial.kernel.AppError.bad_request("unsafe_provider_url", "AI provider base_url must be a public HTTPS domain resolving to public IPs"))
     }
     let id = ksocial.kernel.new_uuid_v7()
     let enc = if api_key != "" {
@@ -354,8 +354,8 @@ fn estimate_tokens(text: str) -> u64 {
 }
 
 /// Execute OpenAI-compatible chat completion over HTTP when API key is configured.
-fn call_openai_compat(base_url: str, api_key: str, model_id: str, system_prompt: str, user_prompt: str) -> Option<(str, u64, u64)> needs { http.Client } {
-    if api_key == "" || !ksocial.identity.is_safe_oidc_url(base_url) { return .None }
+fn call_openai_compat(base_url: str, api_key: str, model_id: str, system_prompt: str, user_prompt: str) -> Option<(str, u64, u64)> needs { http.Client, std.sys.Dns } {
+    if api_key == "" || !ksocial.identity.is_safe_oidc_url_resolved(base_url) { return .None }
     let url = "${base_url}/chat/completions"
     let body = OpenAiChatRequest {
         model: model_id.clone()
@@ -398,7 +398,7 @@ pub fn ask_assistant(
     request_id: str,
     use_rag: bool,
     now: u64,
-) -> Result<AiChatResult, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random, http.Client } {
+) -> Result<AiChatResult, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client } {
     if prompt.trim() == "" {
         return .Err(ksocial.kernel.AppError.bad_request("empty_prompt", "prompt is required"))
     }

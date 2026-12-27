@@ -270,7 +270,7 @@ pub fn route_oidc_start(mut req: http.Request, shared: std.sync.Shared<std.sync.
 }
 
 /// GET /v1/auth/providers/{provider}/callback (Full OIDC code exchange + JWKS validation + session issuance)
-pub fn route_oidc_callback(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+pub fn route_oidc_callback(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client } {
     let cfg = ksocial.platform.load_config()
     let key = req.param(0) ?? ""
     let q = raw_query_str(req)
@@ -336,7 +336,7 @@ pub fn route_org_sso_start(mut req: http.Request, shared: std.sync.Shared<std.sy
 }
 
 /// GET /v1/auth/orgs/{orgSlug}/sso/callback
-pub fn route_org_sso_callback(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+pub fn route_org_sso_callback(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client } {
     let cfg = ksocial.platform.load_config()
     let slug = req.param(0) ?? ""
     let q = raw_query_str(req)
@@ -433,7 +433,7 @@ pub fn route_link_start(req: http.Request, shared: std.sync.Shared<std.sync.Mute
 }
 
 /// GET /v1/me/identities/{provider}/link/callback
-pub fn route_link_callback(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+pub fn route_link_callback(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client } {
     let cfg = ksocial.platform.load_config()
     let key = req.param(0) ?? ""
     let q = raw_query_str(req)

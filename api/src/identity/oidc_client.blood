@@ -147,8 +147,8 @@ pub enum OidcVerifyError {
 }
 
 /// Fetch OIDC discovery document with SSRF validation (AUTH-OIDC-010, AUTH-SSO-004).
-pub fn fetch_oidc_discovery(issuer_url: str) -> Result<OidcDiscoveryDoc, OidcVerifyError> needs { http.Client } {
-    if !is_safe_oidc_url(issuer_url) { return .Err(.UnsafeUrl) }
+pub fn fetch_oidc_discovery(issuer_url: str) -> Result<OidcDiscoveryDoc, OidcVerifyError> needs { http.Client, std.sys.Dns } {
+    if !is_safe_oidc_url_resolved(issuer_url) { return .Err(.UnsafeUrl) }
     let base = if issuer_url.ends_with("/") { issuer_url[0..issuer_url.len() - 1].clone() } else { issuer_url.clone() }
     let url = "${base}/.well-known/openid-configuration"
     let req = http.ClientRequest.get(url)
@@ -160,7 +160,7 @@ pub fn fetch_oidc_discovery(issuer_url: str) -> Result<OidcDiscoveryDoc, OidcVer
             let parsed = try std.json.decode<OidcDiscoveryDoc>(text)
             match parsed {
                 .Ok(doc) => {
-                    if !is_safe_oidc_url(doc.authorization_endpoint) || !is_safe_oidc_url(doc.token_endpoint) || !is_safe_oidc_url(doc.jwks_uri) {
+                    if !is_safe_oidc_url_resolved(doc.authorization_endpoint) || !is_safe_oidc_url_resolved(doc.token_endpoint) || !is_safe_oidc_url_resolved(doc.jwks_uri) {
                         return .Err(.UnsafeUrl)
                     }
                     .Ok(doc)
@@ -173,8 +173,8 @@ pub fn fetch_oidc_discovery(issuer_url: str) -> Result<OidcDiscoveryDoc, OidcVer
 }
 
 /// Fetch JWKS keys from a provider's `jwks_uri` (SSRF-checked).
-pub fn fetch_jwks(jwks_uri: str) -> Result<Vec<JwkKey>, OidcVerifyError> needs { http.Client } {
-    if !is_safe_oidc_url(jwks_uri) { return .Err(.UnsafeUrl) }
+pub fn fetch_jwks(jwks_uri: str) -> Result<Vec<JwkKey>, OidcVerifyError> needs { http.Client, std.sys.Dns } {
+    if !is_safe_oidc_url_resolved(jwks_uri) { return .Err(.UnsafeUrl) }
     let req = http.ClientRequest.get(jwks_uri)
     let res = try http.Client.execute(req)
     match res {
@@ -199,8 +199,8 @@ pub fn exchange_authorization_code(
     code: str,
     redirect_uri: str,
     code_verifier: str,
-) -> Result<str, OidcVerifyError> needs { http.Client } {
-    if !is_safe_oidc_url(token_endpoint) { return .Err(.UnsafeUrl) }
+) -> Result<str, OidcVerifyError> needs { http.Client, std.sys.Dns } {
+    if !is_safe_oidc_url_resolved(token_endpoint) { return .Err(.UnsafeUrl) }
     let form = ""
     std.url.push_query(mut form, "grant_type", "authorization_code")
     form.push("&")
@@ -342,7 +342,7 @@ pub fn resolve_jwk_with_refresh(
     jwks_uri: str,
     kid: str,
     now: u64,
-) -> Result<JwkKey, OidcVerifyError> needs { http.Client } {
+) -> Result<JwkKey, OidcVerifyError> needs { http.Client, std.sys.Dns } {
     if cache.find_key(provider_key, kid, now) is .Some(k) {
         return .Ok(k)
     }
@@ -391,7 +391,8 @@ test "eddsa id token verifies with valid jwk and rejects tampered signature, hs2
 }
 
 test "jwks cache refreshes once on unknown kid and rate-limits repeat refreshes" {
-    provide { http.Client.Stub(.empty()) } {
+    provide { std.sys.Dns.Memory, http.Client.Stub(.empty()) } {
+        std.sys.DnsTable.set("auth.kwork.io.vn", ["104.21.40.10"])
         http.ClientStubCtrl.on_get("/oidc/jwks", 200, r#"{"keys":[{"kid":"k2","kty":"OKP","alg":"EdDSA","x":"AAAA","n":"","e":""}]}"#)
         let cache = JwksCache.new()
         let found = resolve_jwk_with_refresh(mut cache, "kauth", "https://auth.kwork.io.vn/oidc/jwks", "k2", 1000)

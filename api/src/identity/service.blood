@@ -447,7 +447,7 @@ pub fn complete_oidc_login(
     ip_hash: str,
     ua: str,
     correlation_id: str,
-) -> Result<(IssuedSession, str), ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random, http.Client } {
+) -> Result<(IssuedSession, str), ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client } {
     let now = ksocial.kernel.now_unix_seconds()
     let tx_opt = store.consume_transaction(ksocial.kernel.sha256_hex(state), now)
     if tx_opt is .None {
@@ -724,7 +724,9 @@ test "full register -> verify -> login -> reset password -> throttle lifecycle (
 }
 
 test "full oidc callback login with fake ed25519 issuer and no email auto-merge (T-OIDC-001, T-ID-002)" {
-    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+    provide { std.sys.Host } {
+        provide { std.sys.Dns.Memory, http.Client.Stub(.empty()) } {
+        std.sys.DnsTable.set("auth.kwork.io.vn", ["104.21.40.10"])
         let seed: [u8; 32] = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8]
         let sk = jwt.SigningKey.ed25519_from_array(seed)
         let pk = std.crypto.ed25519_public(seed)
@@ -763,5 +765,6 @@ test "full oidc callback login with fake ed25519 issuer and no email auto-merge 
             "ip1", "ua", "cor2",
         )
         assert done is .Ok(_)
+        }
     }
 }

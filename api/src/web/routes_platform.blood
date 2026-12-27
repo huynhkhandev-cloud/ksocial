@@ -80,7 +80,7 @@ pub fn route_ai_models(req: http.Request, shared: std.sync.Shared<std.sync.Mutex
     match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
 }
 
-pub fn route_ai_chat(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+pub fn route_ai_chat(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Dns, http.Client } {
     let cfg = ksocial.platform.load_config()
     let org_id = req.param(0) ?? ""
     let body = match (try req.json<AiChatRequest>()) {
@@ -390,7 +390,7 @@ pub fn route_console_refund(mut req: http.Request, shared: std.sync.Shared<std.s
     match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
 }
 
-pub fn route_console_upsert_ai_provider(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn route_console_upsert_ai_provider(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Dns } {
     let cfg = ksocial.platform.load_config()
     let body = match (try req.json<UpsertAiProviderRequest>()) {
         .Ok(b) => b

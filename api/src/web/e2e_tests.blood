@@ -57,7 +57,10 @@ test "e2e account security: sessions, identities, password change, security acti
 }
 
 test "e2e multi-tenancy isolation, invitations, org sso, rbac, messaging, meetings, files, search, ai, and sepay billing" {
-    provide { std.sys.Host, std.sys.Env.Overlay(ksocial.platform.test_env_patch()?), http.Client.Stub(.empty()), App.Ksocial } {
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Overlay(ksocial.platform.test_env_patch()?), std.sys.Dns.Memory, http.Client.Stub(.empty()), App.Ksocial } {
+        std.sys.DnsTable.set("acme.okta.com", ["54.210.10.20"])
+        std.sys.DnsTable.set("127.0.0.1.nip.io", ["127.0.0.1"])
         let owner_c = register_and_login("owner@acme.example", "owner strong passphrase 1", "Owner")
         let bob_c = register_and_login("bob@acme.example", "bob strong passphrase 222", "Bob")
         let stranger_c = register_and_login("stranger@other.example", "stranger strong passphrase", "Stranger")
@@ -79,9 +82,11 @@ test "e2e multi-tenancy isolation, invitations, org sso, rbac, messaging, meetin
         assert http.call(.Post, "/v1/invitations/accept", auth_json(stranger_c), "{\"token\":\"${inv.token}\"}").status == 403
         assert http.call(.Post, "/v1/invitations/accept", auth_json(bob_c), "{\"token\":\"${inv.token}\"}").status == 200
 
-        // 3. Organization SSO IdP: SSRF rejected, valid tested + activated, secret redacted (T-SEC-001)
+        // 3. Organization SSO IdP: SSRF (metadata + hex IP + nip.io loopback) rejected, valid tested + activated, secret redacted (T-SEC-001)
         let bad_idp = http.call(.Post, "/v1/orgs/${oid}/sso/providers", auth_json(owner_c), r#"{"name":"Bad","issuer":"https://169.254.169.254","client_id":"c","client_secret":"s12345","authorization_endpoint":"https://169.254.169.254/a","token_endpoint":"https://169.254.169.254/t","jwks_uri":"https://169.254.169.254/j","jit_enabled":false}"#)
         assert bad_idp.status == 400
+        let bad_nip = http.call(.Post, "/v1/orgs/${oid}/sso/providers", auth_json(owner_c), r#"{"name":"Nip","issuer":"https://127.0.0.1.nip.io","client_id":"c","client_secret":"s12345","authorization_endpoint":"https://127.0.0.1.nip.io/a","token_endpoint":"https://127.0.0.1.nip.io/t","jwks_uri":"https://127.0.0.1.nip.io/j","jit_enabled":false}"#)
+        assert bad_nip.status == 400
         let ok_idp = http.call(.Post, "/v1/orgs/${oid}/sso/providers", auth_json(owner_c), r#"{"name":"Okta","issuer":"https://acme.okta.com","client_id":"cid-1","client_secret":"top-secret-9999","authorization_endpoint":"https://acme.okta.com/auth","token_endpoint":"https://acme.okta.com/token","jwks_uri":"https://acme.okta.com/jwks","jit_enabled":false}"#)
         assert ok_idp.status == 201
         assert !body_text(ok_idp).contains("top-secret-9999")
@@ -159,5 +164,6 @@ test "e2e multi-tenancy isolation, invitations, org sso, rbac, messaging, meetin
 
         // 10. Console admin endpoints reject regular app sessions (AUTH-SESSION-007 / BR-006)
         assert http.call(.Get, "/console/v1/feature-flags", auth_json(owner_c)).status == 401
+        }
     }
 }
