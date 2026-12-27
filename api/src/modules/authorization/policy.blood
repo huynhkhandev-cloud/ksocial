@@ -1,0 +1,230 @@
+namespace ksocial.authorization
+
+/// Custom or system RBAC role (docs/03-product-requirements/requirements-and-traceability.md).
+@derive(std.Json)
+pub struct Role {
+    id: str
+    tenant_id: str
+    scope: str
+    name: str
+    description: str
+    permissions: Vec<str>
+    is_system: bool
+}
+
+@derive(std.Json)
+pub struct RoleAssignment {
+    id: str
+    tenant_id: str
+    user_id: str
+    role_id: str
+    granted_by: str
+    expires_at: u64
+    created_at: u64
+}
+
+pub struct AuthorizationStore {
+    roles: Vec<Role>
+    assignments: Vec<RoleAssignment>
+}
+
+pub fn AuthorizationStore.new() -> AuthorizationStore {
+    AuthorizationStore { roles: [], assignments: [] }
+}
+
+/// Built-in organization role permission matrix (deny by default).
+pub fn built_in_org_permissions(role: str) -> Vec<str> {
+    if role == "owner" {
+        return [
+            "messaging:read", "messaging:send",
+            "meetings:read", "meetings:create", "meetings:join",
+            "files:read", "files:write",
+            "mail:use", "search:read", "ai:use", "ai:manage_knowledge",
+            "org:manage_members", "org:manage_invitations", "org:manage_domains",
+            "org:manage_sso", "org:manage_billing", "org:manage_roles",
+            "org:manage_policy", "org:view_audit", "org:delete",
+        ]
+    }
+    if role == "admin" {
+        return [
+            "messaging:read", "messaging:send",
+            "meetings:read", "meetings:create", "meetings:join",
+            "files:read", "files:write",
+            "mail:use", "search:read", "ai:use", "ai:manage_knowledge",
+            "org:manage_members", "org:manage_invitations", "org:manage_domains",
+            "org:view_audit",
+        ]
+    }
+    if role == "member" {
+        return [
+            "messaging:read", "messaging:send",
+            "meetings:read", "meetings:create", "meetings:join",
+            "files:read", "files:write",
+            "mail:use", "search:read", "ai:use",
+        ]
+    }
+    if role == "guest" {
+        return ["messaging:read", "messaging:send", "meetings:read", "meetings:join", "files:read"]
+    }
+    []
+}
+
+/// Built-in platform console permissions. Explicitly contains ZERO tenant content permissions (BR-006).
+pub fn built_in_platform_permissions() -> Vec<str> {
+    [
+        "platform:manage_providers",
+        "platform:view_security_events",
+        "platform:manage_plans",
+        "platform:manage_billing",
+        "platform:manage_ai",
+        "platform:manage_flags",
+        "platform:grant_support",
+        "platform:view_audit",
+    ]
+}
+
+/// Evaluate whether a tenant member holds `permission` (deny by default).
+pub fn AuthorizationStore.can_in_tenant(
+    store: AuthorizationStore,
+    tenant_id: str,
+    user_id: str,
+    membership_role: str,
+    permission: str,
+    now: u64,
+) -> bool {
+    // Platform permissions are never evaluated inside tenant scope
+    if permission.starts_with("platform:") { return false }
+    let base = built_in_org_permissions(membership_role)
+    if base.contains(permission) { return true }
+    // Check custom role assignments scoped to this tenant
+    for a in store.assignments {
+        if a.tenant_id == tenant_id && a.user_id == user_id {
+            if a.expires_at == 0 || now < a.expires_at {
+                for r in store.roles {
+                    if r.id == a.role_id && r.tenant_id == tenant_id && r.permissions.contains(permission) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Evaluate whether a console operator holds a platform permission (requires `is_platform_admin` + MFA, AUTH-SESSION-007).
+pub fn can_in_platform(is_platform_admin: bool, has_mfa: bool, audience: str, permission: str) -> bool {
+    if !is_platform_admin || !has_mfa || audience != "console" { return false }
+    if !permission.starts_with("platform:") { return false }
+    built_in_platform_permissions().contains(permission)
+}
+
+pub fn AuthorizationStore.create_role(
+    mut store: AuthorizationStore,
+    tenant_id: str,
+    actor_role: str,
+    actor_id: str,
+    name: str,
+    description: str,
+    permissions: Vec<str>,
+    now: u64,
+) -> Result<Role, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if !store.can_in_tenant(tenant_id, actor_id, actor_role, "org:manage_roles", now) {
+        return .Err(ksocial.kernel.AppError.forbidden("forbidden", "missing org:manage_roles permission"))
+    }
+    // Prevent privilege escalation: cannot grant platform:* or permissions actor does not hold (T-AZ-002)
+    let clean_perms: Vec<str> = []
+    for p in permissions {
+        if p.starts_with("platform:") || !store.can_in_tenant(tenant_id, actor_id, actor_role, p, now) {
+            return .Err(ksocial.kernel.AppError.forbidden("privilege_escalation_denied", "cannot grant permission you do not hold"))
+        }
+        clean_perms.push(p.clone())
+    }
+    let id = ksocial.kernel.new_uuid_v7()
+    let copy_perms: Vec<str> = []
+    for p in clean_perms { copy_perms.push(p.clone()) }
+    let role = Role {
+        id: id.clone()
+        tenant_id: tenant_id.clone()
+        scope: "organization"
+        name: name.clone()
+        description: description.clone()
+        permissions: clean_perms
+        is_system: false
+    }
+    store.roles.push(role)
+    .Ok(Role {
+        id, tenant_id: tenant_id.clone(), scope: "organization", name: name.clone(),
+        description: description.clone(), permissions: copy_perms, is_system: false
+    })
+}
+
+pub fn AuthorizationStore.assign_role(
+    mut store: AuthorizationStore,
+    tenant_id: str,
+    actor_role: str,
+    actor_id: str,
+    target_user_id: str,
+    role_id: str,
+    now: u64,
+) -> Result<RoleAssignment, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if !store.can_in_tenant(tenant_id, actor_id, actor_role, "org:manage_roles", now) {
+        return .Err(ksocial.kernel.AppError.forbidden("forbidden", "missing org:manage_roles permission"))
+    }
+    let found = false
+    for r in store.roles {
+        if r.id == role_id && r.tenant_id == tenant_id { found = true }
+    }
+    if !found { return .Err(ksocial.kernel.AppError.not_found("role_not_found", "role not found in tenant")) }
+    let a = RoleAssignment {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: tenant_id.clone()
+        user_id: target_user_id.clone()
+        role_id: role_id.clone()
+        granted_by: actor_id.clone()
+        expires_at: 0
+        created_at: now
+    }
+    let out = RoleAssignment {
+        id: a.id.clone(), tenant_id: a.tenant_id.clone(), user_id: a.user_id.clone(),
+        role_id: a.role_id.clone(), granted_by: a.granted_by.clone(), expires_at: a.expires_at, created_at: a.created_at
+    }
+    store.assignments.push(a)
+    .Ok(out)
+}
+
+pub fn AuthorizationStore.list_roles(store: AuthorizationStore, tenant_id: str) -> Vec<Role> {
+    let out: Vec<Role> = []
+    for r in store.roles {
+        if r.tenant_id == tenant_id {
+            let ps: Vec<str> = []
+            for p in r.permissions { ps.push(p.clone()) }
+            out.push(Role {
+                id: r.id.clone(), tenant_id: r.tenant_id.clone(), scope: r.scope.clone(),
+                name: r.name.clone(), description: r.description.clone(), permissions: ps, is_system: r.is_system
+            })
+        }
+    }
+    out
+}
+
+test "rbac denies by default, blocks privilege escalation, and isolates platform from tenant (T-AZ-002)" {
+    provide { std.sys.Host } {
+        let az = AuthorizationStore.new()
+        assert az.can_in_tenant("t1", "u1", "member", "messaging:send", 100)
+        assert !az.can_in_tenant("t1", "u1", "member", "org:manage_sso", 100)
+        assert az.can_in_tenant("t1", "u_owner", "owner", "org:manage_sso", 100)
+        // Platform admin has no implicit tenant access and requires MFA + console audience
+        assert can_in_platform(true, true, "console", "platform:manage_providers")
+        assert !can_in_platform(true, false, "console", "platform:manage_providers")
+        assert !can_in_platform(true, true, "app", "platform:manage_providers")
+        assert !can_in_platform(true, true, "console", "messaging:read")
+        // Owner cannot create a role with platform:* permissions
+        assert az.create_role("t1", "owner", "u_owner", "bad", "", ["platform:manage_providers"], 100) is .Err(_)
+        // Owner can delegate org:manage_sso to an admin via custom role
+        let r = az.create_role("t1", "owner", "u_owner", "SSO Manager", "", ["org:manage_sso"], 100)
+        assert r is .Ok(_)
+        let rid = match r { .Ok(v) => v.id, .Err(_) => "" }
+        assert az.assign_role("t1", "owner", "u_owner", "u_admin", rid, 100) is .Ok(_)
+        assert az.can_in_tenant("t1", "u_admin", "admin", "org:manage_sso", 100)
+    }
+}

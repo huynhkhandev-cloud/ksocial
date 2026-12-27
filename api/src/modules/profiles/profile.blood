@@ -1,0 +1,155 @@
+namespace ksocial.profiles
+
+@derive(std.Json)
+pub struct UserProfile {
+    user_id: str
+    display_name: str
+    bio: str
+    title: str
+    avatar_file_id: str
+    locale: str
+    timezone: str
+    updated_at: u64
+}
+
+@derive(std.Json)
+pub struct UserPreferences {
+    user_id: str
+    theme: str
+    email_notifications: bool
+    push_notifications: bool
+    sound_enabled: bool
+    updated_at: u64
+}
+
+pub struct ProfileStore {
+    profiles: Vec<UserProfile>
+    preferences: Vec<UserPreferences>
+}
+
+pub fn ProfileStore.new() -> ProfileStore {
+    ProfileStore { profiles: [], preferences: [] }
+}
+
+pub fn ProfileStore.get_or_default_profile(s: ProfileStore, user_id: str, fallback_name: str) -> UserProfile {
+    for p in s.profiles {
+        if p.user_id == user_id {
+            return UserProfile {
+                user_id: p.user_id.clone(), display_name: p.display_name.clone(), bio: p.bio.clone(),
+                title: p.title.clone(), avatar_file_id: p.avatar_file_id.clone(), locale: p.locale.clone(),
+                timezone: p.timezone.clone(), updated_at: p.updated_at
+            }
+        }
+    }
+    UserProfile {
+        user_id: user_id.clone()
+        display_name: fallback_name.clone()
+        bio: ""
+        title: ""
+        avatar_file_id: ""
+        locale: "vi"
+        timezone: "Asia/Ho_Chi_Minh"
+        updated_at: 0
+    }
+}
+
+pub fn ProfileStore.upsert_profile(
+    mut s: ProfileStore,
+    user_id: str,
+    display_name: str,
+    bio: str,
+    title: str,
+    avatar_file_id: str,
+    locale: str,
+    timezone: str,
+    now: u64,
+) -> Result<UserProfile, ksocial.kernel.AppError> {
+    if display_name.trim() == "" || display_name.len() > 120 {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_display_name", "display_name must be 1-120 chars"))
+    }
+    let loc = if locale == "en" || locale == "vi" { locale.clone() } else { "vi" }
+    let i: u64 = 0
+    while i < s.profiles.len() {
+        if s.profiles[i].user_id == user_id {
+            s.profiles[i].display_name = display_name.trim()
+            s.profiles[i].bio = bio.clone()
+            s.profiles[i].title = title.clone()
+            s.profiles[i].avatar_file_id = avatar_file_id.clone()
+            s.profiles[i].locale = loc
+            s.profiles[i].timezone = timezone.clone()
+            s.profiles[i].updated_at = now
+            return .Ok(s.get_or_default_profile(user_id, display_name))
+        }
+        i = i + 1
+    }
+    s.profiles.push(UserProfile {
+        user_id: user_id.clone()
+        display_name: display_name.trim()
+        bio: bio.clone()
+        title: title.clone()
+        avatar_file_id: avatar_file_id.clone()
+        locale: loc
+        timezone: timezone.clone()
+        updated_at: now
+    })
+    .Ok(s.get_or_default_profile(user_id, display_name))
+}
+
+pub fn ProfileStore.get_or_default_preferences(s: ProfileStore, user_id: str) -> UserPreferences {
+    for p in s.preferences {
+        if p.user_id == user_id {
+            return UserPreferences {
+                user_id: p.user_id.clone(), theme: p.theme.clone(),
+                email_notifications: p.email_notifications, push_notifications: p.push_notifications,
+                sound_enabled: p.sound_enabled, updated_at: p.updated_at
+            }
+        }
+    }
+    UserPreferences {
+        user_id: user_id.clone()
+        theme: "system"
+        email_notifications: true
+        push_notifications: true
+        sound_enabled: true
+        updated_at: 0
+    }
+}
+
+pub fn ProfileStore.upsert_preferences(
+    mut s: ProfileStore,
+    user_id: str,
+    theme: str,
+    email_notifications: bool,
+    push_notifications: bool,
+    sound_enabled: bool,
+    now: u64,
+) -> Result<UserPreferences, ksocial.kernel.AppError> {
+    if theme != "light" && theme != "dark" && theme != "system" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_theme", "theme must be light, dark, or system"))
+    }
+    let i: u64 = 0
+    while i < s.preferences.len() {
+        if s.preferences[i].user_id == user_id {
+            s.preferences[i].theme = theme.clone()
+            s.preferences[i].email_notifications = email_notifications
+            s.preferences[i].push_notifications = push_notifications
+            s.preferences[i].sound_enabled = sound_enabled
+            s.preferences[i].updated_at = now
+            return .Ok(s.get_or_default_preferences(user_id))
+        }
+        i = i + 1
+    }
+    s.preferences.push(UserPreferences {
+        user_id: user_id.clone(), theme: theme.clone(),
+        email_notifications, push_notifications, sound_enabled, updated_at: now
+    })
+    .Ok(s.get_or_default_preferences(user_id))
+}
+
+test "profiles and preferences upsert and validate inputs" {
+    let ps = ProfileStore.new()
+    assert ps.upsert_profile("u1", "Alice", "Engineer", "Lead", "", "en", "UTC", 100) is .Ok(_)
+    assert ps.get_or_default_profile("u1", "").display_name == "Alice"
+    assert ps.upsert_preferences("u1", "dark", true, false, true, 100) is .Ok(_)
+    assert ps.upsert_preferences("u1", "neon", true, false, true, 100) is .Err(_)
+}

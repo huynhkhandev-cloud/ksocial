@@ -1,0 +1,752 @@
+namespace ksocial.organizations
+
+@derive(std.Json)
+pub struct Organization {
+    id: str
+    slug: str
+    name: str
+    kind: str
+    status: str
+    owner_user_id: str
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct Membership {
+    id: str
+    tenant_id: str
+    user_id: str
+    role: str
+    status: str
+    joined_via: str
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct Invitation {
+    id: str
+    tenant_id: str
+    email: str
+    role: str
+    token_hash: str
+    invited_by_user_id: str
+    status: str
+    expires_at: u64
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct OrganizationDomain {
+    id: str
+    tenant_id: str
+    domain: str
+    txt_token: str
+    verified_at: u64
+    created_at: u64
+}
+
+/// Organization OIDC IdP config (AUTH-SSO-001..006). Secret is encrypted at rest and never returned.
+pub struct OrganizationIdp {
+    id: str
+    tenant_id: str
+    name: str
+    issuer: str
+    client_id: str
+    client_secret_enc: str
+    secret_last4: str
+    authorization_endpoint: str
+    token_endpoint: str
+    jwks_uri: str
+    redirect_uri: str
+    allowed_algorithms: Vec<str>
+    jit_enabled: bool
+    jit_default_role: str
+    last_test_ok_at: u64
+    status: str
+    created_at: u64
+}
+
+/// Safe public projection of `OrganizationIdp` (write-only secret -> `secret_set` + `secret_last4`, AUTH-SSO-006).
+@derive(std.Json)
+pub struct OrganizationIdpView {
+    id: str
+    tenant_id: str
+    name: str
+    issuer: str
+    client_id: str
+    secret_set: bool
+    secret_last4: str
+    authorization_endpoint: str
+    token_endpoint: str
+    jwks_uri: str
+    redirect_uri: str
+    jit_enabled: bool
+    jit_default_role: str
+    last_test_ok_at: u64
+    status: str
+}
+
+@derive(std.Json)
+pub struct OrgLoginPolicy {
+    tenant_id: str
+    allowed_methods: Vec<str>
+    enforce_sso: bool
+    sso_fallback: str
+    sso_reauth_window_seconds: u64
+}
+
+pub struct OrganizationStore {
+    organizations: Vec<Organization>
+    memberships: Vec<Membership>
+    invitations: Vec<Invitation>
+    domains: Vec<OrganizationDomain>
+    idps: Vec<OrganizationIdp>
+    policies: Vec<OrgLoginPolicy>
+}
+
+pub fn OrganizationStore.new() -> OrganizationStore {
+    OrganizationStore {
+        organizations: []
+        memberships: []
+        invitations: []
+        domains: []
+        idps: []
+        policies: []
+    }
+}
+
+pub fn idp_to_view(p: OrganizationIdp) -> OrganizationIdpView {
+    OrganizationIdpView {
+        id: p.id.clone()
+        tenant_id: p.tenant_id.clone()
+        name: p.name.clone()
+        issuer: p.issuer.clone()
+        client_id: p.client_id.clone()
+        secret_set: p.client_secret_enc != ""
+        secret_last4: p.secret_last4.clone()
+        authorization_endpoint: p.authorization_endpoint.clone()
+        token_endpoint: p.token_endpoint.clone()
+        jwks_uri: p.jwks_uri.clone()
+        redirect_uri: p.redirect_uri.clone()
+        jit_enabled: p.jit_enabled
+        jit_default_role: p.jit_default_role.clone()
+        last_test_ok_at: p.last_test_ok_at
+        status: p.status.clone()
+    }
+}
+
+fn clone_org(o: Organization) -> Organization {
+    Organization {
+        id: o.id.clone(), slug: o.slug.clone(), name: o.name.clone(),
+        kind: o.kind.clone(), status: o.status.clone(), owner_user_id: o.owner_user_id.clone(), created_at: o.created_at
+    }
+}
+
+fn clone_membership(m: Membership) -> Membership {
+    Membership {
+        id: m.id.clone(), tenant_id: m.tenant_id.clone(), user_id: m.user_id.clone(),
+        role: m.role.clone(), status: m.status.clone(), joined_via: m.joined_via.clone(), created_at: m.created_at
+    }
+}
+
+/// Auto-provision a personal tenant for every user (multi-tenancy model: Organization == tenant).
+pub fn OrganizationStore.ensure_personal_tenant(mut s: OrganizationStore, user_id: str, display_name: str, now: u64) -> Organization needs { std.sys.Clock, std.sys.Random } {
+    for o in s.organizations {
+        if o.kind == "personal" && o.owner_user_id == user_id {
+            return clone_org(o)
+        }
+    }
+    let id = ksocial.kernel.new_uuid_v7()
+    let org = Organization {
+        id: id.clone()
+        slug: "personal-${id[0..8]}"
+        name: "${display_name} Personal"
+        kind: "personal"
+        status: "active"
+        owner_user_id: user_id.clone()
+        created_at: now
+    }
+    let copy = clone_org(org)
+    s.organizations.push(org)
+    s.memberships.push(Membership {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: id.clone()
+        user_id: user_id.clone()
+        role: "owner"
+        status: "active"
+        joined_via: "created"
+        created_at: now
+    })
+    s.policies.push(OrgLoginPolicy {
+        tenant_id: id
+        allowed_methods: ["password", "google", "kauth"]
+        enforce_sso: false
+        sso_fallback: "owners_only"
+        sso_reauth_window_seconds: 3600
+    })
+    copy
+}
+
+/// UC-ORG-001: Create an organization; creator becomes owner.
+pub fn OrganizationStore.create_organization(mut s: OrganizationStore, creator_user_id: str, raw_slug: str, name: str, now: u64) -> Result<Organization, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let slug = ksocial.identity.normalize_email(raw_slug)
+    if slug.len() < 2 || slug.len() > 64 || slug.contains(" ") {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_slug", "organization slug must be 2-64 url-safe chars"))
+    }
+    if name.trim() == "" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_name", "organization name is required"))
+    }
+    for o in s.organizations {
+        if o.slug == slug {
+            return .Err(ksocial.kernel.AppError.conflict("slug_taken", "organization slug already exists"))
+        }
+    }
+    let id = ksocial.kernel.new_uuid_v7()
+    let org = Organization {
+        id: id.clone()
+        slug: slug.clone()
+        name: name.trim()
+        kind: "organization"
+        status: "active"
+        owner_user_id: creator_user_id.clone()
+        created_at: now
+    }
+    let copy = clone_org(org)
+    s.organizations.push(org)
+    s.memberships.push(Membership {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: id.clone()
+        user_id: creator_user_id.clone()
+        role: "owner"
+        status: "active"
+        joined_via: "created"
+        created_at: now
+    })
+    s.policies.push(OrgLoginPolicy {
+        tenant_id: id
+        allowed_methods: ["password", "google", "kauth", "org_oidc"]
+        enforce_sso: false
+        sso_fallback: "owners_only"
+        sso_reauth_window_seconds: 3600
+    })
+    .Ok(copy)
+}
+
+pub fn OrganizationStore.find_by_id(s: OrganizationStore, org_id: str) -> Option<Organization> {
+    for o in s.organizations {
+        if o.id == org_id && o.status != "deleted" { return .Some(clone_org(o)) }
+    }
+    .None
+}
+
+pub fn OrganizationStore.find_by_slug(s: OrganizationStore, slug: str) -> Option<Organization> {
+    let norm = ksocial.identity.normalize_email(slug)
+    for o in s.organizations {
+        if o.slug == norm && o.status != "deleted" { return .Some(clone_org(o)) }
+    }
+    .None
+}
+
+pub fn OrganizationStore.find_membership(s: OrganizationStore, tenant_id: str, user_id: str) -> Option<Membership> {
+    for m in s.memberships {
+        if m.tenant_id == tenant_id && m.user_id == user_id && m.status == "active" {
+            return .Some(clone_membership(m))
+        }
+    }
+    .None
+}
+
+/// ORG-FR-001 / BR-005 / T-AZ-001: Verify client-supplied `org_id` against server-side membership.
+pub fn OrganizationStore.verify_tenant_context(
+    s: OrganizationStore,
+    user_id: str,
+    org_id: str,
+    correlation_id: str,
+) -> Result<ksocial.kernel.TenantContext, ksocial.kernel.AppError> {
+    if s.find_by_id(org_id) is .None {
+        return .Err(ksocial.kernel.AppError.not_found("organization_not_found", "organization not found"))
+    }
+    let m_opt = s.find_membership(org_id, user_id)
+    if m_opt is .Some(m) {
+        return .Ok(ksocial.kernel.TenantContext {
+            tenant_id: org_id.clone()
+            user_id: user_id.clone()
+            role: m.role.clone()
+            correlation_id: correlation_id.clone()
+        })
+    }
+    .Err(ksocial.kernel.AppError.forbidden("tenant_access_denied", "not a member of this organization"))
+}
+
+/// Enforce organization SSO policy when accessing org resources (T-SSO-001).
+pub fn OrganizationStore.check_sso_policy(
+    s: OrganizationStore,
+    tenant_id: str,
+    member_role: str,
+    session: ksocial.identity.SessionRecord,
+) -> Result<(), ksocial.kernel.AppError> {
+    for p in s.policies {
+        if p.tenant_id == tenant_id {
+            if !p.enforce_sso { return .Ok(()) }
+            if session.org_sso_assertions.contains(tenant_id) { return .Ok(()) }
+            if p.sso_fallback == "owners_only" && member_role == "owner" { return .Ok(()) }
+            return .Err(ksocial.kernel.AppError.forbidden("org_sso_required", "organization policy requires signing in with organization SSO"))
+        }
+    }
+    .Ok(())
+}
+
+pub fn OrganizationStore.list_user_orgs(s: OrganizationStore, user_id: str) -> Vec<Organization> {
+    let out: Vec<Organization> = []
+    for m in s.memberships {
+        if m.user_id == user_id && m.status == "active" {
+            if s.find_by_id(m.tenant_id) is .Some(o) {
+                out.push(o)
+            }
+        }
+    }
+    out
+}
+
+pub fn OrganizationStore.list_members(s: OrganizationStore, tenant_id: str) -> Vec<Membership> {
+    let out: Vec<Membership> = []
+    for m in s.memberships {
+        if m.tenant_id == tenant_id && m.status == "active" {
+            out.push(clone_membership(m))
+        }
+    }
+    out
+}
+
+fn count_active_owners(s: OrganizationStore, tenant_id: str) -> u64 {
+    let n: u64 = 0
+    for m in s.memberships {
+        if m.tenant_id == tenant_id && m.status == "active" && m.role == "owner" {
+            n = n + 1
+        }
+    }
+    n
+}
+
+/// Update member role or remove member while enforcing BR-008 (org always retains >= 1 owner).
+pub fn OrganizationStore.update_member_role(mut s: OrganizationStore, tenant_id: str, target_user_id: str, new_role: str) -> Result<(), ksocial.kernel.AppError> {
+    if new_role != "owner" && new_role != "admin" && new_role != "member" && new_role != "guest" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_role", "unsupported role"))
+    }
+    let i: u64 = 0
+    while i < s.memberships.len() {
+        if s.memberships[i].tenant_id == tenant_id && s.memberships[i].user_id == target_user_id && s.memberships[i].status == "active" {
+            if s.memberships[i].role == "owner" && new_role != "owner" && count_active_owners(s, tenant_id) <= 1 {
+                return .Err(ksocial.kernel.AppError.conflict("last_owner", "organization must retain at least one owner"))
+            }
+            s.memberships[i].role = new_role.clone()
+            return .Ok(())
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("member_not_found", "member not found"))
+}
+
+pub fn OrganizationStore.remove_member(mut s: OrganizationStore, tenant_id: str, target_user_id: str) -> Result<(), ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.memberships.len() {
+        if s.memberships[i].tenant_id == tenant_id && s.memberships[i].user_id == target_user_id && s.memberships[i].status == "active" {
+            if s.memberships[i].role == "owner" && count_active_owners(s, tenant_id) <= 1 {
+                return .Err(ksocial.kernel.AppError.conflict("last_owner", "cannot remove the last owner of an organization"))
+            }
+            s.memberships[i].status = "removed"
+            return .Ok(())
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("member_not_found", "member not found"))
+}
+
+/// UC-ORG-002: Create one-time signed invitation (returns `(Invitation, raw_token)`).
+pub fn OrganizationStore.create_invitation(
+    mut s: OrganizationStore,
+    tenant_id: str,
+    invited_by: str,
+    raw_email: str,
+    role: str,
+    now: u64,
+) -> Result<(Invitation, str), ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let email = ksocial.identity.normalize_email(raw_email)
+    if !ksocial.identity.email_is_plausible(email) {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_email", "valid email required"))
+    }
+    if role != "admin" && role != "member" && role != "guest" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_role", "invitation role must be admin, member, or guest"))
+    }
+    let raw_token = ksocial.kernel.random_urlsafe(32)
+    let inv = Invitation {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: tenant_id.clone()
+        email: email.clone()
+        role: role.clone()
+        token_hash: ksocial.kernel.sha256_hex(raw_token)
+        invited_by_user_id: invited_by.clone()
+        status: "pending"
+        expires_at: now + 604800
+        created_at: now
+    }
+    let copy = Invitation {
+        id: inv.id.clone(), tenant_id: inv.tenant_id.clone(), email: inv.email.clone(),
+        role: inv.role.clone(), token_hash: "", invited_by_user_id: inv.invited_by_user_id.clone(),
+        status: inv.status.clone(), expires_at: inv.expires_at, created_at: inv.created_at
+    }
+    s.invitations.push(inv)
+    .Ok((copy, raw_token))
+}
+
+/// Accept invitation: requires authenticated user with matching verified email (BR-002 / multi-tenancy).
+pub fn OrganizationStore.accept_invitation(
+    mut s: OrganizationStore,
+    raw_token: str,
+    accepting_user_id: str,
+    accepting_user_email: str,
+    email_verified: bool,
+    now: u64,
+) -> Result<Membership, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if !email_verified {
+        return .Err(ksocial.kernel.AppError.forbidden("email_not_verified", "verify your email before accepting invitations"))
+    }
+    let th = ksocial.kernel.sha256_hex(raw_token)
+    let norm_email = ksocial.identity.normalize_email(accepting_user_email)
+    let i: u64 = 0
+    while i < s.invitations.len() {
+        if ksocial.kernel.ct_eq_str(s.invitations[i].token_hash, th) {
+            if s.invitations[i].status != "pending" || now > s.invitations[i].expires_at {
+                return .Err(ksocial.kernel.AppError.bad_request("invitation_invalid", "invitation is expired or already used"))
+            }
+            if s.invitations[i].email != norm_email {
+                return .Err(ksocial.kernel.AppError.forbidden("invitation_email_mismatch", "invitation belongs to a different email address"))
+            }
+            s.invitations[i].status = "accepted"
+            let tid = s.invitations[i].tenant_id.clone()
+            let r = s.invitations[i].role.clone()
+            if s.find_membership(tid, accepting_user_id) is .Some(existing) {
+                return .Ok(existing)
+            }
+            let m = Membership {
+                id: ksocial.kernel.new_uuid_v7()
+                tenant_id: tid
+                user_id: accepting_user_id.clone()
+                role: r
+                status: "active"
+                joined_via: "invitation"
+                created_at: now
+            }
+            let copy = clone_membership(m)
+            s.memberships.push(m)
+            return .Ok(copy)
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("invitation_invalid", "invitation not found"))
+}
+
+/// UC-ORG-004: Add organization domain with DNS TXT challenge token (AUTH-SSO-001).
+pub fn OrganizationStore.add_domain(mut s: OrganizationStore, tenant_id: str, raw_domain: str, now: u64) -> Result<OrganizationDomain, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let domain = ksocial.identity.normalize_email(raw_domain)
+    if !domain.contains(".") || domain.contains("@") || domain.contains(" ") {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_domain", "valid domain name required"))
+    }
+    for d in s.domains {
+        if d.domain == domain && d.verified_at > 0 {
+            return .Err(ksocial.kernel.AppError.conflict("domain_claimed", "domain is already verified by another organization"))
+        }
+    }
+    let rec = OrganizationDomain {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: tenant_id.clone()
+        domain: domain.clone()
+        txt_token: "ksocial-verify=${ksocial.kernel.random_urlsafe(18)}"
+        verified_at: 0
+        created_at: now
+    }
+    let copy = OrganizationDomain {
+        id: rec.id.clone(), tenant_id: rec.tenant_id.clone(), domain: rec.domain.clone(),
+        txt_token: rec.txt_token.clone(), verified_at: 0, created_at: now
+    }
+    s.domains.push(rec)
+    .Ok(copy)
+}
+
+/// Mark domain verified once DNS TXT matches (grants discovery + email trust only, NEVER creates membership).
+pub fn OrganizationStore.verify_domain(mut s: OrganizationStore, tenant_id: str, domain_id: str, observed_txt: str, now: u64) -> Result<OrganizationDomain, ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.domains.len() {
+        if s.domains[i].id == domain_id && s.domains[i].tenant_id == tenant_id {
+            let target_domain = s.domains[i].domain.clone()
+            for other in s.domains {
+                if other.domain == target_domain && other.verified_at > 0 && other.id != domain_id {
+                    return .Err(ksocial.kernel.AppError.conflict("domain_claimed", "domain already verified by another organization"))
+                }
+            }
+            if !ksocial.kernel.ct_eq_str(s.domains[i].txt_token, observed_txt) {
+                return .Err(ksocial.kernel.AppError.bad_request("dns_txt_mismatch", "DNS TXT verification record did not match"))
+            }
+            s.domains[i].verified_at = now
+            let d = s.domains[i]
+            return .Ok(OrganizationDomain {
+                id: d.id.clone(), tenant_id: d.tenant_id.clone(), domain: d.domain.clone(),
+                txt_token: d.txt_token.clone(), verified_at: d.verified_at, created_at: d.created_at
+            })
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("domain_not_found", "domain not found"))
+}
+
+/// Discover org SSO hint by verified email domain (AUTH-SSO-007). Returns `Option<orgSlug>`.
+pub fn OrganizationStore.discover_sso_slug_for_email(s: OrganizationStore, raw_email: str) -> Option<str> {
+    let email = ksocial.identity.normalize_email(raw_email)
+    let parts = email.split("@")
+    if parts.len() != 2 { return .None }
+    let domain = parts[1]
+    for d in s.domains {
+        if d.domain == domain && d.verified_at > 0 {
+            // Only advertise if the org has an active IdP
+            for idp in s.idps {
+                if idp.tenant_id == d.tenant_id && idp.status == "active" {
+                    if s.find_by_id(d.tenant_id) is .Some(org) {
+                        return .Some(org.slug)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// UC-ORG-003: Configure organization OIDC provider (SSRF-checked, encrypted write-only secret, starts as `draft`).
+pub fn OrganizationStore.create_idp(
+    mut s: OrganizationStore,
+    cfg: ksocial.platform.AppConfig,
+    tenant_id: str,
+    org_slug: str,
+    name: str,
+    issuer: str,
+    client_id: str,
+    client_secret: str,
+    auth_endpoint: str,
+    token_endpoint: str,
+    jwks_uri: str,
+    jit_enabled: bool,
+    now: u64,
+) -> Result<OrganizationIdpView, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    // AUTH-SSO-004 / T-SSO-003: SSRF protection on all IdP URLs
+    if !ksocial.identity.is_safe_oidc_url(issuer) || !ksocial.identity.is_safe_oidc_url(auth_endpoint) || !ksocial.identity.is_safe_oidc_url(token_endpoint) || !ksocial.identity.is_safe_oidc_url(jwks_uri) {
+        return .Err(ksocial.kernel.AppError.bad_request("unsafe_issuer_url", "IdP URLs must be public HTTPS endpoints"))
+    }
+    if client_id.trim() == "" || client_secret.trim() == "" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_idp_config", "client_id and client_secret are required"))
+    }
+    let id = ksocial.kernel.new_uuid_v7()
+    let enc = ksocial.kernel.envelope_encrypt(cfg.master_key_id, cfg.master_encryption_key, "org:${tenant_id}:idp:${id}", client_secret) ?? ""
+    if enc == "" { return .Err(ksocial.kernel.AppError.internal("failed to encrypt client secret")) }
+    let rec = OrganizationIdp {
+        id: id.clone()
+        tenant_id: tenant_id.clone()
+        name: name.clone()
+        issuer: issuer.clone()
+        client_id: client_id.clone()
+        client_secret_enc: enc
+        secret_last4: ksocial.kernel.secret_last4(client_secret)
+        authorization_endpoint: auth_endpoint.clone()
+        token_endpoint: token_endpoint.clone()
+        jwks_uri: jwks_uri.clone()
+        redirect_uri: "${cfg.api_public_url}/v1/auth/orgs/${org_slug}/sso/callback"
+        allowed_algorithms: ["RS256", "EdDSA"]
+        jit_enabled
+        jit_default_role: "member"
+        last_test_ok_at: 0
+        status: "draft"
+        created_at: now
+    }
+    let view = idp_to_view(rec)
+    s.idps.push(rec)
+    .Ok(view)
+}
+
+/// AUTH-SSO-003: Record successful test connection for draft/disabled IdP.
+pub fn OrganizationStore.mark_idp_tested(mut s: OrganizationStore, tenant_id: str, idp_id: str, now: u64) -> Result<OrganizationIdpView, ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.idps.len() {
+        if s.idps[i].id == idp_id && s.idps[i].tenant_id == tenant_id {
+            s.idps[i].last_test_ok_at = now
+            return .Ok(idp_to_view(s.idps[i]))
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("idp_not_found", "organization IdP not found"))
+}
+
+/// AUTH-SSO-005: Activate IdP only after successful test.
+pub fn OrganizationStore.activate_idp(mut s: OrganizationStore, tenant_id: str, idp_id: str) -> Result<OrganizationIdpView, ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.idps.len() {
+        if s.idps[i].id == idp_id && s.idps[i].tenant_id == tenant_id {
+            if s.idps[i].last_test_ok_at == 0 {
+                return .Err(ksocial.kernel.AppError.conflict("idp_not_tested", "test the IdP connection before activating"))
+            }
+            s.idps[i].status = "active"
+            return .Ok(idp_to_view(s.idps[i]))
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("idp_not_found", "organization IdP not found"))
+}
+
+/// AUTH-SSO-006: Rotate client secret (write-only, updates last-4 fingerprint).
+pub fn OrganizationStore.rotate_idp_secret(mut s: OrganizationStore, cfg: ksocial.platform.AppConfig, tenant_id: str, idp_id: str, new_secret: str) -> Result<OrganizationIdpView, ksocial.kernel.AppError> needs { std.sys.Random } {
+    if new_secret.trim() == "" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_secret", "new client secret is required"))
+    }
+    let i: u64 = 0
+    while i < s.idps.len() {
+        if s.idps[i].id == idp_id && s.idps[i].tenant_id == tenant_id {
+            let enc = ksocial.kernel.envelope_encrypt(cfg.master_key_id, cfg.master_encryption_key, "org:${tenant_id}:idp:${idp_id}", new_secret) ?? ""
+            if enc == "" { return .Err(ksocial.kernel.AppError.internal("failed to encrypt secret")) }
+            s.idps[i].client_secret_enc = enc
+            s.idps[i].secret_last4 = ksocial.kernel.secret_last4(new_secret)
+            return .Ok(idp_to_view(s.idps[i]))
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("idp_not_found", "organization IdP not found"))
+}
+
+pub fn OrganizationStore.update_login_policy(mut s: OrganizationStore, tenant_id: str, enforce_sso: bool, sso_fallback: str) -> Result<OrgLoginPolicy, ksocial.kernel.AppError> {
+    if sso_fallback != "none" && sso_fallback != "owners_only" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_policy", "sso_fallback must be none or owners_only"))
+    }
+    if enforce_sso {
+        let has_active = false
+        for p in s.idps {
+            if p.tenant_id == tenant_id && p.status == "active" { has_active = true }
+        }
+        if !has_active {
+            return .Err(ksocial.kernel.AppError.conflict("no_active_idp", "activate an organization IdP before enforcing SSO"))
+        }
+    }
+    let i: u64 = 0
+    while i < s.policies.len() {
+        if s.policies[i].tenant_id == tenant_id {
+            s.policies[i].enforce_sso = enforce_sso
+            s.policies[i].sso_fallback = sso_fallback.clone()
+            let methods: Vec<str> = []
+            for m in s.policies[i].allowed_methods { methods.push(m.clone()) }
+            return .Ok(OrgLoginPolicy {
+                tenant_id: tenant_id.clone()
+                allowed_methods: methods
+                enforce_sso
+                sso_fallback: sso_fallback.clone()
+                sso_reauth_window_seconds: s.policies[i].sso_reauth_window_seconds
+            })
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("organization_not_found", "organization not found"))
+}
+
+pub fn OrganizationStore.find_active_idp_for_org(s: OrganizationStore, tenant_id: str) -> Option<OrganizationIdp> {
+    for p in s.idps {
+        if p.tenant_id == tenant_id && p.status == "active" {
+            let algs: Vec<str> = []
+            for a in p.allowed_algorithms { algs.push(a.clone()) }
+            return .Some(OrganizationIdp {
+                id: p.id.clone(), tenant_id: p.tenant_id.clone(), name: p.name.clone(),
+                issuer: p.issuer.clone(), client_id: p.client_id.clone(),
+                client_secret_enc: p.client_secret_enc.clone(), secret_last4: p.secret_last4.clone(),
+                authorization_endpoint: p.authorization_endpoint.clone(), token_endpoint: p.token_endpoint.clone(),
+                jwks_uri: p.jwks_uri.clone(), redirect_uri: p.redirect_uri.clone(),
+                allowed_algorithms: algs, jit_enabled: p.jit_enabled, jit_default_role: p.jit_default_role.clone(),
+                last_test_ok_at: p.last_test_ok_at, status: p.status.clone(), created_at: p.created_at
+            })
+        }
+    }
+    .None
+}
+
+pub fn OrganizationStore.list_idps(s: OrganizationStore, tenant_id: str) -> Vec<OrganizationIdpView> {
+    let out: Vec<OrganizationIdpView> = []
+    for p in s.idps {
+        if p.tenant_id == tenant_id { out.push(idp_to_view(p)) }
+    }
+    out
+}
+
+pub fn OrganizationStore.list_domains(s: OrganizationStore, tenant_id: str) -> Vec<OrganizationDomain> {
+    let out: Vec<OrganizationDomain> = []
+    for d in s.domains {
+        if d.tenant_id == tenant_id {
+            out.push(OrganizationDomain {
+                id: d.id.clone(), tenant_id: d.tenant_id.clone(), domain: d.domain.clone(),
+                txt_token: d.txt_token.clone(), verified_at: d.verified_at, created_at: d.created_at
+            })
+        }
+    }
+    out
+}
+
+test "org lifecycle enforces last-owner, invitation email match, domain-only discovery, ssrf, and sso policy (T-SSO-001..003, T-AZ-001)" {
+    provide { std.sys.Host } {
+        let s = OrganizationStore.new()
+        let cfg = ksocial.platform.load_config()
+        let org_res = s.create_organization("u_owner", "acme", "Acme Corp", 100)
+        assert org_res is .Ok(_)
+        let org_id = match org_res { .Ok(o) => o.id, .Err(_) => "" }
+
+        // Cross-tenant access denied for non-member (T-AZ-001)
+        assert s.verify_tenant_context("u_stranger", org_id, "cor1") is .Err(_)
+        assert s.verify_tenant_context("u_owner", org_id, "cor1") is .Ok(_)
+
+        // Last owner cannot be removed or demoted (BR-008)
+        assert s.remove_member(org_id, "u_owner") is .Err(_)
+        assert s.update_member_role(org_id, "u_owner", "admin") is .Err(_)
+
+        // Invitation requires matching verified email
+        let inv_res = s.create_invitation(org_id, "u_owner", "bob@acme.example", "member", 100)
+        let inv_tok = match inv_res { .Ok((_, t)) => t, .Err(_) => "" }
+        assert s.accept_invitation(inv_tok, "u_other", "evil@acme.example", true, 120) is .Err(_)
+        assert s.accept_invitation(inv_tok, "u_bob", "bob@acme.example", true, 120) is .Ok(_)
+
+        // SSRF URL blocked for org IdP (T-SSO-003)
+        assert s.create_idp(cfg, org_id, "acme", "Bad", "https://169.254.169.254/oidc", "cid", "sec-1234", "https://169.254.169.254/a", "https://169.254.169.254/t", "https://169.254.169.254/j", false, 150) is .Err(_)
+
+        // Valid IdP requires test before activation; secret never leaked
+        let idp_res = s.create_idp(cfg, org_id, "acme", "Okta", "https://acme.okta.com", "cid", "super-secret-9876", "https://acme.okta.com/auth", "https://acme.okta.com/token", "https://acme.okta.com/jwks", false, 150)
+        assert idp_res is .Ok(_)
+        let idp_id = match idp_res {
+            .Ok(v) => {
+                assert v.secret_set && v.secret_last4 == "9876"
+                v.id
+            }
+            .Err(_) => ""
+        }
+        assert s.activate_idp(org_id, idp_id) is .Err(_)
+        assert s.mark_idp_tested(org_id, idp_id, 160) is .Ok(_)
+        assert s.activate_idp(org_id, idp_id) is .Ok(_)
+
+        // Verified domain enables discovery hint ONLY, never creates membership (T-SSO-002)
+        let dom_res = s.add_domain(org_id, "acme.example", 170)
+        let (dom_id, txt) = match dom_res { .Ok(d) => (d.id, d.txt_token), .Err(_) => ("", "") }
+        assert s.discover_sso_slug_for_email("alice@acme.example") is .None
+        assert s.verify_domain(org_id, dom_id, txt, 180) is .Ok(_)
+        assert s.discover_sso_slug_for_email("alice@acme.example") == Option.Some("acme")
+        assert s.find_membership(org_id, "u_uninvited_alice") is .None
+
+        // Enforced SSO blocks password session for members, allows owner break-glass (T-SSO-001)
+        assert s.update_login_policy(org_id, true, "owners_only") is .Ok(_)
+        let pwd_sess = ksocial.identity.SessionRecord {
+            id: "s1", user_id: "u_bob", family_id: "f1", token_hash: "th", audience: "app",
+            auth_method: "password", auth_time: 100, amr: ["pwd"], org_sso_assertions: [],
+            ip_hash: "", user_agent: "", created_at: 100, last_seen_at: 100, idle_expires_at: 9999,
+            absolute_expires_at: 9999, revoked_at: 0, revoked_reason: ""
+        }
+        assert s.check_sso_policy(org_id, "member", pwd_sess) is .Err(_)
+        assert s.check_sso_policy(org_id, "owner", pwd_sess) is .Ok(_)
+    }
+}
