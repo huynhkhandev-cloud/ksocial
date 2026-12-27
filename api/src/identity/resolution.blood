@@ -1,0 +1,112 @@
+namespace ksocial.identity
+
+/// A provider identity verified by the protocol adapter. Never contains tokens.
+pub struct VerifiedIdentity {
+    issuer: str
+    subject: str
+    email: Option<str>
+    email_verified: bool
+}
+
+pub struct IdentityLink {
+    issuer: str
+    subject: str
+    user_id: str
+    active: bool
+}
+
+@derive(Eq, Show)
+pub enum Resolution {
+    /// The (issuer, subject) pair is already linked to this user.
+    Existing(str)
+    /// No link and no email collision: a new account may be created.
+    NewUser
+    /// Email belongs to another account. Never merged automatically (AUTH-LINK-004).
+    Conflict
+    /// Identity link is disabled or registration is closed.
+    Denied
+}
+
+/// Decide what a verified external identity means for login. The key is (issuer, subject);
+/// email is never an identity key (AUTH-ID-002, AUTH-ID-003).
+pub fn resolve_login(v: VerifiedIdentity, links: Vec<IdentityLink>, email_owned_by_other_account: bool, registration_open: bool) -> Resolution {
+    for l in links {
+        if l.issuer == v.issuer && l.subject == v.subject {
+            if !l.active { return .Denied }
+            return .Existing(l.user_id.clone())
+        }
+    }
+    if email_owned_by_other_account && v.email_verified { return .Conflict }
+    if !registration_open { return .Denied }
+    if !v.email_verified { return .Denied }
+    .NewUser
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkError { AlreadyLinkedElsewhere, RecentAuthRequired, LastAuthMethod, RequiredByOrganization }
+
+/// Linking requires a fresh authentication (AUTH-LINK-002) and a free identity (AUTH-LINK-005).
+pub fn check_link(v: VerifiedIdentity, links: Vec<IdentityLink>, current_user: str, auth_age_seconds: u64) -> Option<LinkError> {
+    if auth_age_seconds > 600 { return .Some(.RecentAuthRequired) }
+    for l in links {
+        if l.issuer == v.issuer && l.subject == v.subject && l.user_id != current_user {
+            return .Some(.AlreadyLinkedElsewhere)
+        }
+    }
+    .None
+}
+
+/// Unlinking must leave at least one usable method and respect organization policy (AUTH-LINK-007).
+pub fn check_unlink(remaining_methods_after: u64, required_by_org: bool, auth_age_seconds: u64) -> Option<LinkError> {
+    if auth_age_seconds > 600 { return .Some(.RecentAuthRequired) }
+    if required_by_org { return .Some(.RequiredByOrganization) }
+    if remaining_methods_after == 0 { return .Some(.LastAuthMethod) }
+    .None
+}
+
+fn ident(sub: str, email: str, verified: bool) -> VerifiedIdentity {
+    VerifiedIdentity { issuer: "https://accounts.google.com", subject: sub.clone(), email: .Some(email.clone()), email_verified: verified }
+}
+
+fn link(sub: str, user: str, active: bool) -> IdentityLink {
+    IdentityLink { issuer: "https://accounts.google.com", subject: sub.clone(), user_id: user.clone(), active }
+}
+
+test "known identity signs in as its linked user even if email changed" {
+    let r = resolve_login(ident("s1", "new@example.com", true), [link("s1", "u1", true)], false, true)
+    assert r == Resolution.Existing("u1")
+}
+
+test "same subject at another issuer is a different identity" {
+    let other = VerifiedIdentity { issuer: "https://auth.kwork.io.vn/oidc", subject: "s1", email: .None, email_verified: false }
+    assert resolve_login(other, [link("s1", "u1", true)], false, true) == Resolution.Denied
+}
+
+test "matching verified email on another account is a conflict, never a merge" {
+    assert resolve_login(ident("s2", "a@example.com", true), [], true, true) == Resolution.Conflict
+}
+
+test "unverified email cannot create an account" {
+    assert resolve_login(ident("s3", "a@example.com", false), [], false, true) == Resolution.Denied
+}
+
+test "new verified identity creates an account when registration is open" {
+    assert resolve_login(ident("s4", "n@example.com", true), [], false, true) == Resolution.NewUser
+    assert resolve_login(ident("s4", "n@example.com", true), [], false, false) == Resolution.Denied
+}
+
+test "disabled link is denied" {
+    assert resolve_login(ident("s1", "a@example.com", true), [link("s1", "u1", false)], false, true) == Resolution.Denied
+}
+
+test "linking checks ownership and recent authentication" {
+    assert check_link(ident("s1", "a@example.com", true), [link("s1", "u1", true)], "u2", 10) == Option.Some(LinkError.AlreadyLinkedElsewhere)
+    assert check_link(ident("s9", "a@example.com", true), [], "u2", 601) == Option.Some(LinkError.RecentAuthRequired)
+    assert check_link(ident("s9", "a@example.com", true), [], "u2", 10) is .None
+}
+
+test "unlinking protects the last method and organization-required providers" {
+    assert check_unlink(0, false, 10) == Option.Some(LinkError.LastAuthMethod)
+    assert check_unlink(1, true, 10) == Option.Some(LinkError.RequiredByOrganization)
+    assert check_unlink(1, false, 10) is .None
+}

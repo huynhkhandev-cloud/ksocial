@@ -1,0 +1,66 @@
+namespace ksocial.mail
+
+/// Body of Cloudflare Email Sending `POST /accounts/{account_id}/email/sending/send`
+/// (https://developers.cloudflare.com/email-service/api/send-emails/rest-api/, Beta).
+@derive(std.Json)
+pub struct OutgoingEmail { to: str, from: str, subject: str, html: str, text: str }
+
+pub fn send_url(account_id: str) -> str {
+    "https://api.cloudflare.com/client/v4/accounts/${account_id}/email/sending/send"
+}
+
+/// Account email: ask the user to confirm their address. The link is built by the caller
+/// from a hashed-at-rest, single-use token (AUTH-FR-004); the token never appears in logs.
+pub fn verification_email(to: str, from: str, link: str) -> OutgoingEmail {
+    OutgoingEmail {
+        to: to.clone()
+        from: from.clone()
+        subject: "Confirm your KSocial email"
+        html: "<p>Confirm your email to finish creating your account.</p><p><a href=\"${link}\">Confirm email</a></p><p>This link expires in 24 hours. If you did not sign up, ignore this message.</p>"
+        text: "Confirm your email to finish creating your account: ${link}\nThis link expires in 24 hours. If you did not sign up, ignore this message."
+    }
+}
+
+pub fn password_reset_email(to: str, from: str, link: str) -> OutgoingEmail {
+    OutgoingEmail {
+        to: to.clone()
+        from: from.clone()
+        subject: "Reset your KSocial password"
+        html: "<p>We received a request to reset your password.</p><p><a href=\"${link}\">Choose a new password</a></p><p>This link expires in 30 minutes. If you did not ask for this, you can ignore it.</p>"
+        text: "Reset your password: ${link}\nThis link expires in 30 minutes. If you did not ask for this, you can ignore it."
+    }
+}
+
+/// Send through Cloudflare. The API token is a bearer secret: it is passed straight to the
+/// request and never logged. Callers must treat failures as retryable jobs (outbox), not as
+/// signals about whether an address exists.
+pub fn send(account_id: str, api_token: str, mail: OutgoingEmail) needs { http.Client } fails { http.ClientError, http.InvalidHeader } {
+    let req = http.ClientRequest.post(send_url(account_id)).with_bearer(api_token)?.with_json(mail)
+    let _ok = http.Client.execute(req)?.filter_status_ok()?
+}
+
+test "send url uses the documented account path" {
+    assert send_url("abc123") == "https://api.cloudflare.com/client/v4/accounts/abc123/email/sending/send"
+}
+
+test "verification email carries the link in html and text" {
+    let m = verification_email("a@example.com", "no-reply@example.com", "https://app.example/verify?t=abc")
+    assert m.to == "a@example.com"
+    assert m.html.contains("https://app.example/verify?t=abc")
+    assert m.text.contains("https://app.example/verify?t=abc")
+}
+
+test "mail body encodes as the JSON the API expects" {
+    let m = verification_email("a@example.com", "no-reply@example.com", "https://x/y")
+    let json = std.json.encode(m)
+    assert json.contains("\"to\":\"a@example.com\"")
+    assert json.contains("\"from\":\"no-reply@example.com\"")
+    assert json.contains("\"subject\"")
+}
+
+test "send reaches the documented endpoint with a bearer token" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/client/v4/accounts/acc/email/sending/send", 200, r#"{"success":true}"#)
+        send("acc", "token", verification_email("a@example.com", "no-reply@example.com", "https://x/y"))?
+    }
+}

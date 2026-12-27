@@ -1,0 +1,24 @@
+{
+  "name": "ksocial",
+  "private": true,
+  "version": "0.1.0",
+  "description": "KSocial: enterprise communication and collaboration platform (Blood API, React app and console).",
+  "workspaces": ["app", "console", "packages/*"],
+  "scripts": {
+    "prepare": "husky",
+    "dev:app": "npm run dev -w app",
+    "dev:console": "npm run dev -w console",
+    "lint": "npm run lint --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "build": "npm run build -w app -w console",
+    "api:check": "cd api && blood check",
+    "api:test": "cd api && blood test",
+    "api:build": "cd api && blood build ksocial.main -o build/ksocial",
+    "verify": "node scripts/verify.mjs"
+  },
+  "devDependencies": {
+    "husky": "^9.1.7"
+  },
+  "engines": { "node": ">=22" }
+}

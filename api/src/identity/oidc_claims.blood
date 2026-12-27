@@ -1,0 +1,126 @@
+namespace ksocial.identity
+
+/// Claims taken from an already signature-verified ID token.
+pub struct IdTokenClaims {
+    iss: str
+    sub: str
+    aud: Vec<str>
+    azp: Option<str>
+    exp: u64
+    iat: u64
+    nonce: Option<str>
+    email: Option<str>
+    email_verified: bool
+}
+
+/// What this authentication attempt expects (from the one-time transaction and provider config).
+pub struct ExpectedClaims {
+    issuer: str
+    client_id: str
+    nonce: str
+    now: u64
+    skew_seconds: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClaimError {
+    IssuerMismatch
+    AudienceMismatch
+    AuthorizedPartyMismatch
+    Expired
+    IssuedInFuture
+    NonceMismatch
+    MissingSubject
+}
+
+/// Algorithms are an allow-list per provider; `none` and symmetric algorithms never pass
+/// unless explicitly listed, and `none` is refused even then (AUTH-OIDC-005).
+pub fn algorithm_allowed(alg: str, allowed: Vec<str>) -> bool {
+    if alg == "none" || alg == "" { return false }
+    for a in allowed {
+        if a == alg { return true }
+    }
+    false
+}
+
+/// Validate ID token claims (AUTH-OIDC-006). Returns the first failure, or `.None` when valid.
+pub fn validate_claims(c: IdTokenClaims, e: ExpectedClaims) -> Option<ClaimError> {
+    if c.sub == "" { return .Some(.MissingSubject) }
+    if c.iss != e.issuer { return .Some(.IssuerMismatch) }
+    if !c.aud.contains(e.client_id) { return .Some(.AudienceMismatch) }
+    if c.aud.len() > 1 {
+        if c.azp is .Some(party) {
+            if party != e.client_id { return .Some(.AuthorizedPartyMismatch) }
+        } else {
+            return .Some(.AuthorizedPartyMismatch)
+        }
+    }
+    if c.exp + e.skew_seconds <= e.now { return .Some(.Expired) }
+    if c.iat > e.now + e.skew_seconds { return .Some(.IssuedInFuture) }
+    if c.nonce is .Some(n) {
+        if !std.crypto.ct_eq(std.bytes.of_str(n), std.bytes.of_str(e.nonce)) { return .Some(.NonceMismatch) }
+    } else {
+        return .Some(.NonceMismatch)
+    }
+    .None
+}
+
+fn sample() -> IdTokenClaims {
+    IdTokenClaims {
+        iss: "https://auth.kwork.io.vn/oidc"
+        sub: "u1"
+        aud: ["client-1"]
+        azp: .None
+        exp: 2000
+        iat: 1000
+        nonce: .Some("n-1")
+        email: .Some("a@example.com")
+        email_verified: true
+    }
+}
+
+fn expected() -> ExpectedClaims {
+    ExpectedClaims { issuer: "https://auth.kwork.io.vn/oidc", client_id: "client-1", nonce: "n-1", now: 1500, skew_seconds: 60 }
+}
+
+test "valid claims pass" {
+    assert validate_claims(sample(), expected()) is .None
+}
+
+test "wrong issuer, audience and nonce are rejected" {
+    let c = sample()
+    c.iss = "https://evil.example"
+    assert validate_claims(c, expected()) == Option.Some(ClaimError.IssuerMismatch)
+    let d = sample()
+    d.aud = ["other"]
+    assert validate_claims(d, expected()) == Option.Some(ClaimError.AudienceMismatch)
+    let n = sample()
+    n.nonce = .Some("replayed")
+    assert validate_claims(n, expected()) == Option.Some(ClaimError.NonceMismatch)
+    let m = sample()
+    m.nonce = .None
+    assert validate_claims(m, expected()) == Option.Some(ClaimError.NonceMismatch)
+}
+
+test "expired and future-issued tokens are rejected" {
+    let c = sample()
+    c.exp = 1400
+    assert validate_claims(c, expected()) == Option.Some(ClaimError.Expired)
+    let d = sample()
+    d.iat = 1700
+    assert validate_claims(d, expected()) == Option.Some(ClaimError.IssuedInFuture)
+}
+
+test "multiple audiences need a matching azp" {
+    let c = sample()
+    c.aud = ["client-1", "other"]
+    assert validate_claims(c, expected()) == Option.Some(ClaimError.AuthorizedPartyMismatch)
+    c.azp = .Some("client-1")
+    assert validate_claims(c, expected()) is .None
+}
+
+test "none and unlisted algorithms are refused" {
+    assert algorithm_allowed("RS256", ["RS256"])
+    assert !algorithm_allowed("none", ["none", "RS256"])
+    assert !algorithm_allowed("HS256", ["RS256"])
+}

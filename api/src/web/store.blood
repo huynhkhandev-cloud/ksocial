@@ -1,0 +1,80 @@
+namespace ksocial.web
+
+/// In-memory stand-in for the PostgreSQL repositories (ports in the application layer).
+/// It exists so the HTTP contract can be exercised end to end; it is NOT durable and
+/// must be replaced by the `pkg/pg` adapter described in docs/08-database.
+pub struct UserRecord { id: str, email: str, display_name: str, password_hash: str }
+pub struct SessionRecord { token_hash: str, user_id: str }
+pub struct TransactionRecord { state_hash: str, nonce: str, verifier: str, provider: str, return_to: str }
+
+pub struct Store {
+    users: Vec<UserRecord>
+    sessions: Vec<SessionRecord>
+    transactions: Vec<TransactionRecord>
+}
+
+pub fn Store.empty() -> Store {
+    Store { users: [], sessions: [], transactions: [] }
+}
+
+pub fn Store.find_user_by_email(s: Store, email: str) -> Option<UserRecord> {
+    for u in s.users {
+        if u.email == email { return .Some(UserRecord { id: u.id.clone(), email: u.email.clone(), display_name: u.display_name.clone(), password_hash: u.password_hash.clone() }) }
+    }
+    .None
+}
+
+pub fn Store.find_user_by_id(s: Store, id: str) -> Option<UserRecord> {
+    for u in s.users {
+        if u.id == id { return .Some(UserRecord { id: u.id.clone(), email: u.email.clone(), display_name: u.display_name.clone(), password_hash: u.password_hash.clone() }) }
+    }
+    .None
+}
+
+/// Returns false when the email is already registered (the caller still answers neutrally).
+pub fn Store.add_user(mut s: Store, move user: UserRecord) -> bool {
+    for u in s.users {
+        if u.email == user.email { return false }
+    }
+    s.users.push(user)
+    true
+}
+
+pub fn Store.add_session(mut s: Store, move session: SessionRecord) {
+    s.sessions.push(session)
+}
+
+pub fn Store.session_user(s: Store, token_hash: str) -> Option<str> {
+    for x in s.sessions {
+        if x.token_hash == token_hash { return .Some(x.user_id.clone()) }
+    }
+    .None
+}
+
+pub fn Store.revoke_session(mut s: Store, token_hash: str) {
+    let kept: Vec<SessionRecord> = []
+    for x in s.sessions {
+        if x.token_hash != token_hash { kept.push(SessionRecord { token_hash: x.token_hash.clone(), user_id: x.user_id.clone() }) }
+    }
+    s.sessions = kept
+}
+
+pub fn Store.add_transaction(mut s: Store, move t: TransactionRecord) {
+    s.transactions.push(t)
+}
+
+test "duplicate emails are not stored twice" {
+    let s = Store.empty()
+    assert s.add_user(UserRecord { id: "1", email: "a@example.com", display_name: "A", password_hash: "h" })
+    assert !s.add_user(UserRecord { id: "2", email: "a@example.com", display_name: "B", password_hash: "h" })
+    assert s.find_user_by_email("a@example.com") is .Some(_)
+    assert s.find_user_by_email("b@example.com") is .None
+}
+
+test "sessions can be looked up and revoked" {
+    let s = Store.empty()
+    s.add_session(SessionRecord { token_hash: "t", user_id: "u" })
+    assert s.session_user("t") == Option.Some("u")
+    s.revoke_session("t")
+    assert s.session_user("t") is .None
+}

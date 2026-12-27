@@ -1,0 +1,22 @@
+{
+  "name": "@ksocial/design",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "KSocial UI core: the ktask-design glass language (tokens, glass, wallpaper, shell). Customize here once for app and console.",
+  "exports": {
+    ".": "./src/index.ts",
+    "./styles.css": "./src/styles/index.css",
+    "./favicon.svg": "./public/favicon.svg"
+  },
+  "peerDependencies": {
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-router": "^7.0.0"
+  },
+  "dependencies": {
+    "@fontsource/be-vietnam-pro": "^5.2.5",
+    "lucide-react": "^0.511.0",
+    "motion": "^12.0.0"
+  }
+}

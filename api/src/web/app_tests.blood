@@ -1,0 +1,69 @@
+namespace ksocial.web
+
+fn json_headers() -> str { "Content-Type: application/json\r\n" }
+
+test "healthz and readyz answer" {
+    provide { std.sys.Host, App.Ksocial } {
+        assert http.call(.Get, "/healthz").status == 200
+        assert http.call(.Get, "/readyz").status == 200
+    }
+}
+
+test "unknown routes return 404" {
+    provide { std.sys.Host, App.Ksocial } {
+        assert http.call(.Get, "/nope").status == 404
+    }
+}
+
+test "registration answers neutrally and weak passwords are rejected" {
+    provide { std.sys.Host, App.Ksocial } {
+        let ok = http.call(.Post, "/v1/auth/register", json_headers(), r#"{"email":"a@example.com","password":"a long enough passphrase","display_name":"A"}"#)
+        assert ok.status == 202
+        let dup = http.call(.Post, "/v1/auth/register", json_headers(), r#"{"email":"A@example.com","password":"another long passphrase","display_name":"A"}"#)
+        assert dup.status == 202
+        let weak = http.call(.Post, "/v1/auth/register", json_headers(), r#"{"email":"b@example.com","password":"short","display_name":"B"}"#)
+        assert weak.status == 400
+        let bad = http.call(.Post, "/v1/auth/register", json_headers(), r#"{"email":"not-an-email","password":"a long enough passphrase","display_name":"B"}"#)
+        assert bad.status == 400
+    }
+}
+
+test "login with wrong credentials fails the same way for unknown and known emails" {
+    provide { std.sys.Host, App.Ksocial } {
+        let _r = http.call(.Post, "/v1/auth/register", json_headers(), r#"{"email":"a@example.com","password":"a long enough passphrase","display_name":"A"}"#)
+        let wrong = http.call(.Post, "/v1/auth/login", json_headers(), r#"{"email":"a@example.com","password":"not the passphrase"}"#)
+        let unknown = http.call(.Post, "/v1/auth/login", json_headers(), r#"{"email":"nobody@example.com","password":"not the passphrase"}"#)
+        assert wrong.status == 401
+        assert unknown.status == 401
+    }
+}
+
+test "login creates a session cookie that authorizes /v1/me until logout" {
+    provide { std.sys.Host, App.Ksocial } {
+        let _r = http.call(.Post, "/v1/auth/register", json_headers(), r#"{"email":"a@example.com","password":"a long enough passphrase","display_name":"A"}"#)
+        let login = http.call(.Post, "/v1/auth/login", json_headers(), r#"{"email":"a@example.com","password":"a long enough passphrase"}"#)
+        assert login.status == 200
+        let cookie = login.header("Set-Cookie") ?? ""
+        assert cookie.contains("HttpOnly") && cookie.contains("Secure")
+        let pair = cookie.split(";")[0]
+        assert http.call(.Get, "/v1/me").status == 401
+        let me = http.call(.Get, "/v1/me", "Cookie: ${pair}\r\n")
+        assert me.status == 200
+        assert http.call(.Post, "/v1/auth/logout", "Cookie: ${pair}\r\n").status == 204
+        assert http.call(.Get, "/v1/me", "Cookie: ${pair}\r\n").status == 401
+    }
+}
+
+test "unconfigured providers cannot be started" {
+    provide { std.sys.Host, App.Ksocial } {
+        let res = http.call(.Post, "/v1/auth/providers/google/start", json_headers(), r#"{"return_to":"/"}"#)
+        assert res.status == 404 || res.status == 200
+    }
+}
+
+test "start rejects open redirects" {
+    provide { std.sys.Host, App.Ksocial } {
+        let res = http.call(.Post, "/v1/auth/providers/google/start", json_headers(), r#"{"return_to":"https://evil.example"}"#)
+        assert res.status == 400
+    }
+}

@@ -1,0 +1,15 @@
+namespace ksocial
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, ksocial.web.App.Ksocial } {
+        std.sys.Stdio.eprintln("ksocial api listening on http://127.0.0.1:8080")
+        http.serve(8080)?
+    }
+}
+
+test "health endpoint answers ok" {
+    provide { std.sys.Host, ksocial.web.App.Ksocial } {
+        let res = http.call(.Get, "/healthz")
+        assert res.status == 200
+    }
+}

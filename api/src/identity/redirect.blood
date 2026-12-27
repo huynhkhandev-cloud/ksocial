@@ -1,0 +1,28 @@
+namespace ksocial.identity
+
+/// Accept only same-site relative paths for `returnTo` (AUTH-OIDC-008).
+/// Rejects absolute URLs, protocol-relative URLs, backslashes and control characters.
+pub fn return_to_is_safe(path: str) -> bool {
+    if path.len() == 0 || path.len() > 512 { return false }
+    if !path.starts_with("/") { return false }
+    if path.starts_with("//") || path.starts_with("/\\") { return false }
+    for b in std.bytes.of_str(path) {
+        if b < 32 || b == 127 || b == 92 { return false }
+    }
+    if path.contains("://") { return false }
+    true
+}
+
+test "return_to accepts same-site paths" {
+    assert return_to_is_safe("/")
+    assert return_to_is_safe("/inbox?folder=1")
+}
+
+test "return_to rejects open redirects" {
+    assert !return_to_is_safe("")
+    assert !return_to_is_safe("https://evil.example")
+    assert !return_to_is_safe("//evil.example")
+    assert !return_to_is_safe("/\\evil.example")
+    assert !return_to_is_safe("evil")
+    assert !return_to_is_safe("/ok://x")
+}

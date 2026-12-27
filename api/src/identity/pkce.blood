@@ -1,0 +1,34 @@
+namespace ksocial.identity
+
+/// PKCE S256 challenge: BASE64URL(SHA256(verifier)) per RFC 7636 section 4.2.
+pub fn pkce_challenge(verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(verifier))
+    ksocial.kernel.base64url(digest)
+}
+
+/// A verifier must be 43..=128 characters from the unreserved set (RFC 7636 section 4.1).
+pub fn pkce_verifier_is_valid(verifier: str) -> bool {
+    let n = verifier.len()
+    if n < 43 || n > 128 { return false }
+    for b in std.bytes.of_str(verifier) {
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126
+        if !ok { return false }
+    }
+    true
+}
+
+/// Create a fresh random URL-safe token (state, nonce, verifier) from `bytes` random bytes.
+pub fn random_token(bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(bytes)?
+    ksocial.kernel.base64url(raw)
+}
+
+test "pkce challenge matches the RFC 7636 appendix B vector" {
+    assert pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}
+
+test "pkce verifier length and alphabet are enforced" {
+    assert pkce_verifier_is_valid("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    assert !pkce_verifier_is_valid("short")
+    assert !pkce_verifier_is_valid("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk!!")
+}

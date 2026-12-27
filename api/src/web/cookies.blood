@@ -1,0 +1,35 @@
+namespace ksocial.web
+
+pub const SESSION_COOKIE: str = "__Host-ksocial_session"
+
+/// Extract a cookie value from a `Cookie` header.
+pub fn cookie_value(header: str, name: str) -> Option<str> {
+    for part in header.split(";") {
+        let item = part.trim()
+        let prefix = "${name}="
+        if item.starts_with(prefix) {
+            return .Some(item[prefix.len()..item.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Session cookie attributes: HttpOnly, Secure, SameSite=Lax, Path=/ and no Domain (the `__Host-` rules).
+pub fn session_cookie(token: str, max_age_seconds: u64) -> str {
+    "${SESSION_COOKIE}=${token}; Path=/; Max-Age=${max_age_seconds}; HttpOnly; Secure; SameSite=Lax"
+}
+
+pub fn clear_session_cookie() -> str {
+    "${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
+}
+
+test "cookie value is extracted" {
+    assert cookie_value("a=1; __Host-ksocial_session=tok; b=2", SESSION_COOKIE) == Option.Some("tok")
+    assert cookie_value("a=1", SESSION_COOKIE) is .None
+}
+
+test "session cookie carries the security attributes" {
+    let c = session_cookie("t", 60)
+    assert c.contains("HttpOnly") && c.contains("Secure") && c.contains("SameSite=Lax") && c.contains("Path=/")
+    assert !c.contains("Domain")
+}

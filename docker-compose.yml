@@ -1,0 +1,20 @@
+# Local development dependencies. The API itself runs natively (see api/README.md).
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ksocial
+      POSTGRES_PASSWORD: ksocial_dev_only
+      POSTGRES_DB: ksocial
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./api/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ksocial"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+volumes:
+  pgdata:

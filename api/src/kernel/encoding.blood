@@ -1,0 +1,89 @@
+namespace ksocial.kernel
+
+/// RFC 4648 base64url alphabet (no padding), as used by PKCE (RFC 7636).
+fn alphabet() -> str {
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+}
+
+/// Encode bytes as unpadded base64url.
+pub fn base64url(data: [u8]) -> str {
+    let table = alphabet()
+    let out = ""
+    let i: u64 = 0
+    while i + 2 < data.len() {
+        let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8) | data[i + 2].to_u64()
+        out.push(table[(n >> 18) & 63..((n >> 18) & 63) + 1])
+        out.push(table[(n >> 12) & 63..((n >> 12) & 63) + 1])
+        out.push(table[(n >> 6) & 63..((n >> 6) & 63) + 1])
+        out.push(table[n & 63..(n & 63) + 1])
+        i = i + 3
+    }
+    let rest = data.len() - i
+    if rest == 1 {
+        let n = data[i].to_u64() << 16
+        out.push(table[(n >> 18) & 63..((n >> 18) & 63) + 1])
+        out.push(table[(n >> 12) & 63..((n >> 12) & 63) + 1])
+    } else if rest == 2 {
+        let n = (data[i].to_u64() << 16) | (data[i + 1].to_u64() << 8)
+        out.push(table[(n >> 18) & 63..((n >> 18) & 63) + 1])
+        out.push(table[(n >> 12) & 63..((n >> 12) & 63) + 1])
+        out.push(table[(n >> 6) & 63..((n >> 6) & 63) + 1])
+    }
+    out
+}
+
+/// Lowercase hexadecimal encoding.
+pub fn hex(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in data {
+        let v = b.to_u64()
+        out.push(digits[v >> 4..(v >> 4) + 1])
+        out.push(digits[v & 15..(v & 15) + 1])
+    }
+    out
+}
+
+test "base64url matches RFC 4648 vectors without padding" {
+    assert base64url(std.bytes.of_str("")) == ""
+    assert base64url(std.bytes.of_str("f")) == "Zg"
+    assert base64url(std.bytes.of_str("fo")) == "Zm8"
+    assert base64url(std.bytes.of_str("foo")) == "Zm9v"
+    assert base64url(std.bytes.of_str("foob")) == "Zm9vYg"
+    assert base64url(std.bytes.of_str("fooba")) == "Zm9vYmE"
+    assert base64url(std.bytes.of_str("foobar")) == "Zm9vYmFy"
+}
+
+test "hex encodes lowercase" {
+    assert hex(std.bytes.of_str("Az")) == "417a"
+}
+
+/// Decode lowercase or uppercase hex. Returns `.None` on odd length or invalid digits.
+pub fn from_hex(s: str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let hi = std.enc.hex_nibble(s.byte(i))
+        let lo = std.enc.hex_nibble(s.byte(i + 1))
+        if hi is .Some(h) {
+            if lo is .Some(l) {
+                out.push((h << 4) | l)
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+        i = i + 2
+    }
+    .Some(out)
+}
+
+test "hex round trips and rejects bad input" {
+    let decoded = from_hex("417a") ?? []
+    assert decoded.len() == 2
+    assert hex(decoded) == "417a"
+    assert from_hex("4") is .None
+    assert from_hex("zz") is .None
+}

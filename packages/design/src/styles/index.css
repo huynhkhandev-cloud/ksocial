@@ -1,0 +1,7 @@
+/* Core of the ktask-design language. global.css pulls in tailwind, tokens and controls. */
+@import './global.css';
+@import './glass.css';
+@import './shell.css';
+@import './sidebar.css';
+@import './auth.css';
+@import './status.css';

@@ -1,0 +1,160 @@
+namespace ksocial.web
+
+pub const VERSION: str = "0.1.0"
+const SESSION_SECONDS: u64 = 2592000
+
+fn token_hash(token: str) -> str {
+    ksocial.kernel.hex(std.crypto.sha256(std.bytes.of_str(token)))
+}
+
+fn json_error(status: u16, code: str, message: str) -> http.Response {
+    error_response(status, code, message)
+}
+
+/// Neutral answer used for every registration outcome so emails cannot be enumerated.
+fn accepted() -> http.Response {
+    http.Response.json(202, Health { status: "check_your_email", version: VERSION })
+}
+
+fn handle_providers() -> http.Response needs { std.sys.Env } {
+    let list: Vec<ProviderInfo> = []
+    for p in enabled_providers() {
+        list.push(ProviderInfo { key: p.key.clone(), display_name: p.display_name.clone(), kind: "oidc" })
+    }
+    http.Response.json(200, ProvidersResponse { providers: list })
+}
+
+/// Same response shape for every email (AUTH-SSO-007). Organization SSO hints are added
+/// only for verified organization domains once that module exists.
+fn handle_discover(mut req: http.Request) -> http.Response needs { std.sys.Env } {
+    let parsed = try req.json<DiscoverRequest>()
+    if parsed is .Err(_) { return json_error(422, "invalid_request", "email is required") }
+    let methods: Vec<str> = ["password"]
+    for p in enabled_providers() { methods.push(p.key.clone()) }
+    http.Response.json(200, DiscoverResponse { methods })
+}
+
+fn handle_register(mut req: http.Request, store: std.sync.Shared<std.sync.Mutex<Store>>) -> http.Response needs { std.sys.Env, std.sys.Random } {
+    if !registration_open() { return json_error(403, "registration_closed", "registration is closed") }
+    let parsed = try req.json<RegisterRequest>()
+    let body = match parsed {
+        .Ok(b) => b
+        .Err(_) => return json_error(422, "invalid_request", "email, password and display_name are required")
+    }
+    let email = ksocial.identity.normalize_email(body.email)
+    if !ksocial.identity.email_is_plausible(email) { return json_error(400, "invalid_email", "email is not valid") }
+    let issues = ksocial.identity.check_password(body.password, email)
+    if issues.len() > 0 { return json_error(400, "weak_password", "password does not meet the policy") }
+    let hashed: Option<str> = try ksocial.identity.hash_password(body.password, ksocial.identity.default_cost())
+    if hashed is .None { return json_error(500, "internal_error", "could not process the request") }
+    let id = ksocial.identity.random_token(16) ?? "unavailable"
+    let record = UserRecord { id, email: email.clone(), display_name: body.display_name.clone(), password_hash: hashed ?? "" }
+    let _created = std.sync.Shared.with_mutex(store, { mut s => s.add_user(record) })
+    accepted()
+}
+
+fn handle_login(mut req: http.Request, store: std.sync.Shared<std.sync.Mutex<Store>>) -> http.Response needs { std.sys.Env, std.sys.Random } {
+    let parsed = try req.json<LoginRequest>()
+    let body = match parsed {
+        .Ok(b) => b
+        .Err(_) => return json_error(422, "invalid_request", "email and password are required")
+    }
+    let email = ksocial.identity.normalize_email(body.email)
+    let found = std.sync.Shared.with_mutex(store, { s => s.find_user_by_email(email) })
+    // Unknown emails still run a full verification against a dummy hash to equalize timing (AUTH-FR-009).
+    let dummy = "argon2id$$m=19456,t=2,p=1$$00000000000000000000000000000000$$0000000000000000000000000000000000000000000000000000000000000000"
+    let stored = if found is .Some(u) { u.password_hash.clone() } else { dummy }
+    let ok = ksocial.identity.verify_password(body.password, stored)
+    if !ok || found is .None { return json_error(401, "invalid_credentials", "invalid email or password") }
+    let user = found ?? UserRecord { id: "", email: "", display_name: "", password_hash: "" }
+    let token = ksocial.identity.random_token(32) ?? ""
+    if token == "" { return json_error(500, "internal_error", "could not process the request") }
+    let th = token_hash(token)
+    let uid = user.id.clone()
+    std.sync.Shared.with_mutex(store, { mut s => s.add_session(SessionRecord { token_hash: th.clone(), user_id: uid.clone() }) })
+    http.Response.json(200, Health { status: "signed_in", version: VERSION }).with_added_header("Set-Cookie", session_cookie(token, SESSION_SECONDS))
+}
+
+fn session_token(req: http.Request) -> Option<str> {
+    let header = req.header("Cookie") ?? ""
+    cookie_value(header, SESSION_COOKIE)
+}
+
+fn handle_me(req: http.Request, store: std.sync.Shared<std.sync.Mutex<Store>>) -> http.Response {
+    if session_token(req) is .Some(token) {
+        let th = token_hash(token)
+        let uid = std.sync.Shared.with_mutex(store, { s => s.session_user(th) })
+        if uid is .Some(id) {
+            let user = std.sync.Shared.with_mutex(store, { s => s.find_user_by_id(id) })
+            if user is .Some(u) {
+                return http.Response.json(200, MeResponse { id: u.id.clone(), email: u.email.clone(), display_name: u.display_name.clone() })
+            }
+        }
+    }
+    json_error(401, "unauthenticated", "sign in required")
+}
+
+fn handle_logout(req: http.Request, store: std.sync.Shared<std.sync.Mutex<Store>>) -> http.Response {
+    if session_token(req) is .Some(token) {
+        let th = token_hash(token)
+        std.sync.Shared.with_mutex(store, { mut s => s.revoke_session(th.clone()) })
+    }
+    http.Response.empty(204).with_added_header("Set-Cookie", clear_session_cookie())
+}
+
+/// Begin an OIDC authorization-code + PKCE (S256) flow. The one-time transaction (state, nonce,
+/// verifier) is stored server-side; the callback exchange is not implemented yet (see docs/17-roadmap).
+fn handle_start(mut req: http.Request, store: std.sync.Shared<std.sync.Mutex<Store>>) -> http.Response needs { std.sys.Env, std.sys.Random } {
+    let key = req.param(0) ?? ""
+    let parsed = try req.json<StartRequest>()
+    let return_to = if parsed is .Ok(b) { b.return_to.clone() } else { "/" }
+    if !ksocial.identity.return_to_is_safe(return_to) { return json_error(400, "invalid_return_to", "return_to must be a same-site path") }
+    for p in enabled_providers() {
+        if p.key == key {
+            let state = ksocial.identity.random_token(32) ?? ""
+            let nonce = ksocial.identity.random_token(32) ?? ""
+            let verifier = ksocial.identity.random_token(48) ?? ""
+            if state == "" || nonce == "" || verifier == "" { return json_error(500, "internal_error", "could not process the request") }
+            let redirect_uri = "${public_base_url()}/v1/auth/providers/${key}/callback"
+            let url = ksocial.identity.authorization_url(p.authorization_endpoint, p.client_id, redirect_uri, state, nonce, ksocial.identity.pkce_challenge(verifier))
+            let sh = token_hash(state)
+            std.sync.Shared.with_mutex(store, { mut s => s.add_transaction(TransactionRecord { state_hash: sh.clone(), nonce: nonce.clone(), verifier: verifier.clone(), provider: key.clone(), return_to: return_to.clone() }) })
+            return http.Response.json(200, StartResponse { authorization_url: url })
+        }
+    }
+    json_error(404, "provider_disabled", "provider is not available")
+}
+
+layer App.Ksocial: http.App needs { std.sys.Env, std.sys.Random } {
+    let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store.empty())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 0)?
+        b.add(.Get, "/readyz", 1)?
+        b.add(.Get, "/v1/auth/providers", 2)?
+        b.add(.Post, "/v1/auth/discover", 3)?
+        b.add(.Post, "/v1/auth/register", 4)?
+        b.add(.Post, "/v1/auth/login", 5)?
+        b.add(.Post, "/v1/auth/logout", 6)?
+        b.add(.Get, "/v1/me", 7)?
+        b.add(.Post, "/v1/auth/providers/{provider}/start", 8)?
+        b.add(.Get, "/v1/auth/providers/{provider}/callback", 9)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            0 => http.Response.json(200, Health { status: "ok", version: VERSION })
+            1 => http.Response.json(200, Health { status: "ready", version: VERSION })
+            2 => handle_providers()
+            3 => handle_discover(mut req)
+            4 => handle_register(mut req, store)
+            5 => handle_login(mut req, store)
+            6 => handle_logout(req, store)
+            7 => handle_me(req, store)
+            8 => handle_start(mut req, store)
+            9 => json_error(501, "not_implemented", "OIDC callback is not implemented yet")
+            _ => json_error(404, "not_found", "unknown route")
+        }
+    }
+}

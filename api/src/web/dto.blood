@@ -1,0 +1,41 @@
+namespace ksocial.web
+
+@derive(std.Json)
+pub struct ProviderInfo { key: str, display_name: str, kind: str }
+
+@derive(std.Json)
+pub struct ProvidersResponse { providers: Vec<ProviderInfo> }
+
+@derive(std.Json)
+pub struct DiscoverRequest { email: str }
+
+@derive(std.Json)
+pub struct DiscoverResponse { methods: Vec<str> }
+
+@derive(std.Json)
+pub struct RegisterRequest { email: str, password: str, display_name: str }
+
+@derive(std.Json)
+pub struct LoginRequest { email: str, password: str }
+
+@derive(std.Json)
+pub struct StartRequest { return_to: str }
+
+@derive(std.Json)
+pub struct StartResponse { authorization_url: str }
+
+@derive(std.Json)
+pub struct ApiError { code: str, message: str }
+
+@derive(std.Json)
+pub struct ErrorBody { error: ApiError }
+
+@derive(std.Json)
+pub struct Health { status: str, version: str }
+
+pub fn error_response(status: u16, code: str, message: str) -> http.Response {
+    http.Response.json(status, ErrorBody { error: ApiError { code: code.clone(), message: message.clone() } })
+}
+
+@derive(std.Json)
+pub struct MeResponse { id: str, email: str, display_name: str }

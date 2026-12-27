@@ -1,0 +1,28 @@
+namespace ksocial.identity
+
+fn append_param(mut url: str, first: bool, key: str, value: str) {
+    if first { url.push("?") } else { url.push("&") }
+    std.url.push_query(mut url, key, value)
+}
+
+/// Build an OIDC authorization request URL (Authorization Code + PKCE S256).
+pub fn authorization_url(endpoint: str, client_id: str, redirect_uri: str, state: str, nonce: str, challenge: str) -> str {
+    let url = endpoint.clone()
+    append_param(mut url, true, "response_type", "code")
+    append_param(mut url, false, "client_id", client_id)
+    append_param(mut url, false, "redirect_uri", redirect_uri)
+    append_param(mut url, false, "scope", "openid email profile")
+    append_param(mut url, false, "state", state)
+    append_param(mut url, false, "nonce", nonce)
+    append_param(mut url, false, "code_challenge", challenge)
+    append_param(mut url, false, "code_challenge_method", "S256")
+    url
+}
+
+test "authorization url is a well-formed query with PKCE S256" {
+    let u = authorization_url("https://idp.example/auth", "cid", "https://app.example/cb?x=1", "st", "no", "ch")
+    assert u.starts_with("https://idp.example/auth?response_type=code&client_id=cid&redirect_uri=")
+    assert u.contains("&state=st&nonce=no&code_challenge=ch&code_challenge_method=S256")
+    assert u.contains("%3A%2F%2F")
+    assert !u.contains("cb?x=1")
+}
