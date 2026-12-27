@@ -1,0 +1,320 @@
+namespace ksocial.mailbox
+
+/// Connected external mailbox (separate OAuth consent from sign-in — AUTH-GOOGLE-005, UC-MAIL-001).
+pub struct MailAccount {
+    id: str
+    tenant_id: str
+    user_id: str
+    provider: str
+    email: str
+    credentials_enc: str
+    scopes: Vec<str>
+    sync_cursor: str
+    status: str
+    last_synced_at: u64
+    created_at: u64
+}
+
+/// Safe public view of a connected mailbox (credentials are NEVER exposed).
+@derive(std.Json)
+pub struct MailAccountView {
+    id: str
+    tenant_id: str
+    user_id: str
+    provider: str
+    email: str
+    scopes: Vec<str>
+    status: str
+    last_synced_at: u64
+}
+
+@derive(std.Json)
+pub struct MailMessage {
+    id: str
+    tenant_id: str
+    account_id: str
+    user_id: str
+    external_id: str
+    folder: str
+    from_address: str
+    to_addresses: Vec<str>
+    subject: str
+    snippet: str
+    body_text: str
+    is_read: bool
+    received_at: u64
+}
+
+@derive(std.Json)
+pub struct MailDraft {
+    id: str
+    tenant_id: str
+    account_id: str
+    user_id: str
+    to_addresses: Vec<str>
+    subject: str
+    body_text: str
+    status: str
+    sent_at: u64
+    created_at: u64
+}
+
+pub struct MailboxStore {
+    accounts: Vec<MailAccount>
+    messages: Vec<MailMessage>
+    drafts: Vec<MailDraft>
+}
+
+pub fn MailboxStore.new() -> MailboxStore {
+    MailboxStore { accounts: [], messages: [], drafts: [] }
+}
+
+fn account_view(a: MailAccount) -> MailAccountView {
+    let sc: Vec<str> = []
+    for s in a.scopes { sc.push(s.clone()) }
+    MailAccountView {
+        id: a.id.clone(), tenant_id: a.tenant_id.clone(), user_id: a.user_id.clone(),
+        provider: a.provider.clone(), email: a.email.clone(), scopes: sc,
+        status: a.status.clone(), last_synced_at: a.last_synced_at
+    }
+}
+
+/// Connect an external mailbox with envelope-encrypted credentials (never linked to sign-in identity).
+pub fn MailboxStore.connect_account(
+    mut s: MailboxStore,
+    cfg: ksocial.platform.AppConfig,
+    ctx: ksocial.kernel.TenantContext,
+    provider: str,
+    raw_email: str,
+    oauth_token_or_secret: str,
+    scopes: Vec<str>,
+    now: u64,
+) -> Result<MailAccountView, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if provider != "gmail" && provider != "microsoft365" && provider != "imap" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_provider", "provider must be gmail, microsoft365, or imap"))
+    }
+    let email = ksocial.identity.normalize_email(raw_email)
+    if !ksocial.identity.email_is_plausible(email) || oauth_token_or_secret.trim() == "" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_mailbox", "valid email and credentials required"))
+    }
+    let id = ksocial.kernel.new_uuid_v7()
+    let enc = ksocial.kernel.envelope_encrypt(cfg.master_key_id, cfg.master_encryption_key, "mail:${ctx.tenant_id}:${id}", oauth_token_or_secret) ?? ""
+    if enc == "" { return .Err(ksocial.kernel.AppError.internal("failed to encrypt mailbox credentials")) }
+    let sc: Vec<str> = []
+    for x in scopes { sc.push(x.clone()) }
+    let acc = MailAccount {
+        id: id.clone()
+        tenant_id: ctx.tenant_id.clone()
+        user_id: ctx.user_id.clone()
+        provider: provider.clone()
+        email
+        credentials_enc: enc
+        scopes: sc
+        sync_cursor: ""
+        status: "active"
+        last_synced_at: 0
+        created_at: now
+    }
+    let view = account_view(acc)
+    s.accounts.push(acc)
+    .Ok(view)
+}
+
+pub fn MailboxStore.list_accounts(s: MailboxStore, ctx: ksocial.kernel.TenantContext) -> Vec<MailAccountView> {
+    let out: Vec<MailAccountView> = []
+    for a in s.accounts {
+        if a.tenant_id == ctx.tenant_id && a.user_id == ctx.user_id && a.status != "revoked" {
+            out.push(account_view(a))
+        }
+    }
+    out
+}
+
+/// Disconnect & revoke an external mailbox (wipes encrypted credentials).
+pub fn MailboxStore.disconnect_account(mut s: MailboxStore, ctx: ksocial.kernel.TenantContext, account_id: str) -> Result<(), ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.accounts.len() {
+        if s.accounts[i].id == account_id && s.accounts[i].tenant_id == ctx.tenant_id && s.accounts[i].user_id == ctx.user_id {
+            s.accounts[i].status = "revoked"
+            s.accounts[i].credentials_enc = ""
+            return .Ok(())
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("mail_account_not_found", "connected mailbox not found"))
+}
+
+/// Incremental mailbox sync advancing `sync_cursor` and deduplicating by `(account_id, external_id)`.
+pub fn MailboxStore.sync_account(
+    mut s: MailboxStore,
+    ctx: ksocial.kernel.TenantContext,
+    account_id: str,
+    new_cursor: str,
+    incoming_subject: str,
+    incoming_from: str,
+    incoming_body: str,
+    external_id: str,
+    now: u64,
+) -> Result<u64, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let i: u64 = 0
+    while i < s.accounts.len() {
+        if s.accounts[i].id == account_id && s.accounts[i].tenant_id == ctx.tenant_id && s.accounts[i].user_id == ctx.user_id && s.accounts[i].status == "active" {
+            s.accounts[i].sync_cursor = new_cursor.clone()
+            s.accounts[i].last_synced_at = now
+            if external_id != "" {
+                for existing in s.messages {
+                    if existing.account_id == account_id && existing.external_id == external_id {
+                        return .Ok(0)
+                    }
+                }
+                let to_list: Vec<str> = [s.accounts[i].email.clone()]
+                let snip = if incoming_body.len() > 140 { incoming_body[0..140].clone() } else { incoming_body.clone() }
+                s.messages.push(MailMessage {
+                    id: ksocial.kernel.new_uuid_v7()
+                    tenant_id: ctx.tenant_id.clone()
+                    account_id: account_id.clone()
+                    user_id: ctx.user_id.clone()
+                    external_id: external_id.clone()
+                    folder: "inbox"
+                    from_address: incoming_from.clone()
+                    to_addresses: to_list
+                    subject: incoming_subject.clone()
+                    snippet: snip
+                    body_text: incoming_body.clone()
+                    is_read: false
+                    received_at: now
+                })
+                return .Ok(1)
+            }
+            return .Ok(0)
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("mail_account_not_found", "active connected mailbox not found"))
+}
+
+pub fn MailboxStore.list_messages(s: MailboxStore, ctx: ksocial.kernel.TenantContext, limit: u64) -> Vec<MailMessage> {
+    let out: Vec<MailMessage> = []
+    for m in s.messages {
+        if m.tenant_id == ctx.tenant_id && m.user_id == ctx.user_id && out.len() < limit {
+            let tos: Vec<str> = []
+            for t in m.to_addresses { tos.push(t.clone()) }
+            out.push(MailMessage {
+                id: m.id.clone(), tenant_id: m.tenant_id.clone(), account_id: m.account_id.clone(),
+                user_id: m.user_id.clone(), external_id: m.external_id.clone(), folder: m.folder.clone(),
+                from_address: m.from_address.clone(), to_addresses: tos, subject: m.subject.clone(),
+                snippet: m.snippet.clone(), body_text: m.body_text.clone(), is_read: m.is_read, received_at: m.received_at
+            })
+        }
+    }
+    out
+}
+
+pub fn MailboxStore.create_draft(
+    mut s: MailboxStore,
+    ctx: ksocial.kernel.TenantContext,
+    account_id: str,
+    to_addresses: Vec<str>,
+    subject: str,
+    body_text: str,
+    now: u64,
+) -> Result<MailDraft, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let ok_acc = false
+    for a in s.accounts {
+        if a.id == account_id && a.tenant_id == ctx.tenant_id && a.user_id == ctx.user_id && a.status == "active" {
+            ok_acc = true
+        }
+    }
+    if !ok_acc { return .Err(ksocial.kernel.AppError.not_found("mail_account_not_found", "active mailbox not found")) }
+    let tos: Vec<str> = []
+    let tos2: Vec<str> = []
+    for t in to_addresses {
+        tos.push(t.clone())
+        tos2.push(t.clone())
+    }
+    let d = MailDraft {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: ctx.tenant_id.clone()
+        account_id: account_id.clone()
+        user_id: ctx.user_id.clone()
+        to_addresses: tos
+        subject: subject.clone()
+        body_text: body_text.clone()
+        status: "draft"
+        sent_at: 0
+        created_at: now
+    }
+    let out = MailDraft {
+        id: d.id.clone(), tenant_id: d.tenant_id.clone(), account_id: d.account_id.clone(),
+        user_id: d.user_id.clone(), to_addresses: tos2, subject: d.subject.clone(),
+        body_text: d.body_text.clone(), status: "draft", sent_at: 0, created_at: now
+    }
+    s.drafts.push(d)
+    .Ok(out)
+}
+
+/// Send a draft by queueing outbound delivery via outbox (Cloudflare Email Sending / provider adapter).
+pub fn MailboxStore.send_draft(
+    mut s: MailboxStore,
+    mut outbox: ksocial.platform.OutboxStore,
+    cfg: ksocial.platform.AppConfig,
+    ctx: ksocial.kernel.TenantContext,
+    draft_id: str,
+    now: u64,
+) -> Result<MailDraft, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let i: u64 = 0
+    while i < s.drafts.len() {
+        if s.drafts[i].id == draft_id && s.drafts[i].tenant_id == ctx.tenant_id && s.drafts[i].user_id == ctx.user_id {
+            if s.drafts[i].status == "sent" {
+                return .Err(ksocial.kernel.AppError.conflict("already_sent", "draft has already been sent"))
+            }
+            if s.drafts[i].to_addresses.len() == 0 {
+                return .Err(ksocial.kernel.AppError.bad_request("missing_recipients", "at least one recipient is required"))
+            }
+            s.drafts[i].status = "sent"
+            s.drafts[i].sent_at = now
+            for rcpt in s.drafts[i].to_addresses {
+                let outgoing = ksocial.mail.OutgoingEmail {
+                    to: rcpt.clone()
+                    from: cfg.mail_from.clone()
+                    subject: s.drafts[i].subject.clone()
+                    html: "<p>${s.drafts[i].body_text}</p>"
+                    text: s.drafts[i].body_text.clone()
+                }
+                outbox.enqueue(ksocial.kernel.new_uuid_v7(), "mail.draft_sent.v1", draft_id, ctx.tenant_id, std.json.encode(outgoing), now)
+            }
+            let d = s.drafts[i]
+            let tos: Vec<str> = []
+            for t in d.to_addresses { tos.push(t.clone()) }
+            return .Ok(MailDraft {
+                id: d.id.clone(), tenant_id: d.tenant_id.clone(), account_id: d.account_id.clone(),
+                user_id: d.user_id.clone(), to_addresses: tos, subject: d.subject.clone(),
+                body_text: d.body_text.clone(), status: "sent", sent_at: now, created_at: d.created_at
+            })
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("draft_not_found", "draft not found"))
+}
+
+test "mailbox connects with encrypted credentials, syncs, sends draft via outbox, and revokes cleanly" {
+    provide { std.sys.Host } {
+        let mb = MailboxStore.new()
+        let ob = ksocial.platform.OutboxStore.new()
+        let cfg = ksocial.platform.load_config()
+        let ctx = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u1", role: "member", correlation_id: "c1" }
+        let acc = mb.connect_account(cfg, ctx, "gmail", "u1@gmail.com", "oauth-refresh-secret", ["mail.read", "mail.send"], 100)
+        assert acc is .Ok(_)
+        let aid = match acc { .Ok(v) => v.id, .Err(_) => "" }
+        let sync1 = mb.sync_account(ctx, aid, "cur-1", "Hello", "boss@example.com", "Body text", "ext-1", 110)
+        assert (match sync1 { .Ok(n) => n == 1, .Err(_) => false })
+        let sync2 = mb.sync_account(ctx, aid, "cur-2", "Hello", "boss@example.com", "Body text", "ext-1", 120)
+        assert (match sync2 { .Ok(n) => n == 0, .Err(_) => false })
+        let d_res = mb.create_draft(ctx, aid, ["partner@example.com"], "Re: Hello", "Sounds good", 130)
+        let did = match d_res { .Ok(d) => d.id, .Err(_) => "" }
+        assert mb.send_draft(mut ob, cfg, ctx, did, 140) is .Ok(_)
+        assert ob.due_records(140).len() == 1
+        assert mb.disconnect_account(ctx, aid) is .Ok(_)
+        assert mb.list_accounts(ctx).len() == 0
+    }
+}

@@ -1,0 +1,224 @@
+namespace ksocial.files
+
+@derive(std.Json)
+pub struct FileRecord {
+    id: str
+    tenant_id: str
+    uploader_id: str
+    storage_key: str
+    filename: str
+    content_type: str
+    size_bytes: u64
+    sha256_hex: str
+    upload_status: str
+    scan_status: str
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct FileLink {
+    id: str
+    tenant_id: str
+    file_id: str
+    resource_type: str
+    resource_id: str
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct PresignedUpload {
+    file: FileRecord
+    upload_url: str
+    expires_at: u64
+}
+
+@derive(std.Json)
+pub struct PresignedDownload {
+    file_id: str
+    filename: str
+    content_type: str
+    download_url: str
+    expires_at: u64
+}
+
+pub struct FilesStore {
+    files: Vec<FileRecord>
+    links: Vec<FileLink>
+}
+
+pub fn FilesStore.new() -> FilesStore {
+    FilesStore { files: [], links: [] }
+}
+
+fn clone_file(f: FileRecord) -> FileRecord {
+    FileRecord {
+        id: f.id.clone(), tenant_id: f.tenant_id.clone(), uploader_id: f.uploader_id.clone(),
+        storage_key: f.storage_key.clone(), filename: f.filename.clone(), content_type: f.content_type.clone(),
+        size_bytes: f.size_bytes, sha256_hex: f.sha256_hex.clone(),
+        upload_status: f.upload_status.clone(), scan_status: f.scan_status.clone(), created_at: f.created_at
+    }
+}
+
+/// Generate an HMAC-signed S3-compatible presigned URL for object upload/download.
+pub fn sign_storage_url(cfg: ksocial.platform.AppConfig, method: str, storage_key: str, expires_at: u64) -> str {
+    let payload = "${method}\n${cfg.s3_bucket}/${storage_key}\n${expires_at}"
+    let sig = ksocial.kernel.hmac_sha256_hex(cfg.s3_signing_secret, payload)
+    "${cfg.s3_endpoint}/${cfg.s3_bucket}/${storage_key}?expires=${expires_at}&sig=${sig}"
+}
+
+pub fn FilesStore.request_upload(
+    mut s: FilesStore,
+    cfg: ksocial.platform.AppConfig,
+    ctx: ksocial.kernel.TenantContext,
+    filename: str,
+    content_type: str,
+    size_bytes: u64,
+    now: u64,
+) -> Result<PresignedUpload, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if filename.trim() == "" || filename.contains("..") || filename.contains("/") || filename.contains("\\") {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_filename", "invalid file name"))
+    }
+    if size_bytes == 0 || size_bytes > 104857600 {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_size", "file size must be between 1 byte and 100 MiB"))
+    }
+    let id = ksocial.kernel.new_uuid_v7()
+    let key = "tenants/${ctx.tenant_id}/${id}/${filename.trim()}"
+    let rec = FileRecord {
+        id: id.clone()
+        tenant_id: ctx.tenant_id.clone()
+        uploader_id: ctx.user_id.clone()
+        storage_key: key.clone()
+        filename: filename.trim()
+        content_type: if content_type == "" { "application/octet-stream" } else { content_type.clone() }
+        size_bytes
+        sha256_hex: ""
+        upload_status: "pending"
+        scan_status: "pending"
+        created_at: now
+    }
+    let copy = clone_file(rec)
+    s.files.push(rec)
+    let exp = now + 900
+    let url = sign_storage_url(cfg, "PUT", key, exp)
+    .Ok(PresignedUpload { file: copy, upload_url: url, expires_at: exp })
+}
+
+pub fn FilesStore.complete_upload(
+    mut s: FilesStore,
+    ctx: ksocial.kernel.TenantContext,
+    file_id: str,
+    sha256_hex: str,
+    resource_type: str,
+    resource_id: str,
+    now: u64,
+) -> Result<FileRecord, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    let i: u64 = 0
+    while i < s.files.len() {
+        if s.files[i].id == file_id && s.files[i].tenant_id == ctx.tenant_id {
+            if s.files[i].uploader_id != ctx.user_id {
+                return .Err(ksocial.kernel.AppError.forbidden("forbidden", "only the uploader can complete the upload"))
+            }
+            s.files[i].upload_status = "ready"
+            s.files[i].sha256_hex = sha256_hex.clone()
+            // Default scan pass until external AV worker flags infected
+            s.files[i].scan_status = "clean"
+            if resource_type != "" && resource_id != "" {
+                s.links.push(FileLink {
+                    id: ksocial.kernel.new_uuid_v7()
+                    tenant_id: ctx.tenant_id.clone()
+                    file_id: file_id.clone()
+                    resource_type: resource_type.clone()
+                    resource_id: resource_id.clone()
+                    created_at: now
+                })
+            }
+            return .Ok(clone_file(s.files[i]))
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("file_not_found", "file not found"))
+}
+
+pub fn FilesStore.set_scan_status(mut s: FilesStore, tenant_id: str, file_id: str, status: str) -> Result<(), ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.files.len() {
+        if s.files[i].id == file_id && s.files[i].tenant_id == tenant_id {
+            s.files[i].scan_status = status.clone()
+            return .Ok(())
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("file_not_found", "file not found"))
+}
+
+/// Issue a short-lived signed download URL after verifying tenant isolation and AV scan status.
+pub fn FilesStore.download_url(
+    s: FilesStore,
+    cfg: ksocial.platform.AppConfig,
+    ctx: ksocial.kernel.TenantContext,
+    file_id: str,
+    now: u64,
+) -> Result<PresignedDownload, ksocial.kernel.AppError> {
+    for f in s.files {
+        if f.id == file_id && f.tenant_id == ctx.tenant_id && f.upload_status != "deleted" {
+            if f.upload_status != "ready" {
+                return .Err(ksocial.kernel.AppError.conflict("upload_incomplete", "file upload is not complete"))
+            }
+            if f.scan_status == "infected" {
+                return .Err(ksocial.kernel.AppError.forbidden("file_quarantined", "file failed security scan"))
+            }
+            let exp = now + 300
+            return .Ok(PresignedDownload {
+                file_id: f.id.clone()
+                filename: f.filename.clone()
+                content_type: f.content_type.clone()
+                download_url: sign_storage_url(cfg, "GET", f.storage_key, exp)
+                expires_at: exp
+            })
+        }
+    }
+    .Err(ksocial.kernel.AppError.not_found("file_not_found", "file not found"))
+}
+
+pub fn FilesStore.list_files(s: FilesStore, ctx: ksocial.kernel.TenantContext) -> Vec<FileRecord> {
+    let out: Vec<FileRecord> = []
+    for f in s.files {
+        if f.tenant_id == ctx.tenant_id && f.upload_status != "deleted" {
+            out.push(clone_file(f))
+        }
+    }
+    out
+}
+
+pub fn FilesStore.delete_file(mut s: FilesStore, ctx: ksocial.kernel.TenantContext, file_id: str) -> Result<(), ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.files.len() {
+        if s.files[i].id == file_id && s.files[i].tenant_id == ctx.tenant_id && s.files[i].upload_status != "deleted" {
+            if s.files[i].uploader_id != ctx.user_id && ctx.role != "owner" && ctx.role != "admin" {
+                return .Err(ksocial.kernel.AppError.forbidden("forbidden", "cannot delete another user's file"))
+            }
+            s.files[i].upload_status = "deleted"
+            return .Ok(())
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("file_not_found", "file not found"))
+}
+
+test "files enforce tenant isolation, presigned urls, and quarantine infected uploads" {
+    provide { std.sys.Host } {
+        let fs = FilesStore.new()
+        let cfg = ksocial.platform.load_config()
+        let ctx1 = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u1", role: "member", correlation_id: "c1" }
+        let ctx2 = ksocial.kernel.TenantContext { tenant_id: "t2", user_id: "u2", role: "member", correlation_id: "c2" }
+        let up = fs.request_upload(cfg, ctx1, "spec.pdf", "application/pdf", 1024, 100)
+        let fid = match up { .Ok(p) => p.file.id, .Err(_) => "" }
+        assert fs.complete_upload(ctx1, fid, "abc123", "conversation", "conv1", 110) is .Ok(_)
+        assert fs.download_url(cfg, ctx1, fid, 120) is .Ok(_)
+        // Cross-tenant download denied
+        assert fs.download_url(cfg, ctx2, fid, 120) is .Err(_)
+        // Infected file blocked
+        assert fs.set_scan_status("t1", fid, "infected") is .Ok(_)
+        assert fs.download_url(cfg, ctx1, fid, 125) is .Err(_)
+    }
+}

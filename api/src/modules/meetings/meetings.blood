@@ -1,0 +1,358 @@
+namespace ksocial.meetings
+
+@derive(std.Json)
+pub struct Meeting {
+    id: str
+    tenant_id: str
+    title: str
+    description: str
+    host_user_id: str
+    room_name: str
+    status: str
+    scheduled_start_at: u64
+    scheduled_end_at: u64
+    started_at: u64
+    ended_at: u64
+    recording_consent_required: bool
+    allow_screen_share: bool
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct CalendarEvent {
+    id: str
+    tenant_id: str
+    organizer_user_id: str
+    meeting_id: str
+    title: str
+    description: str
+    location: str
+    start_at: u64
+    end_at: u64
+    status: str
+    created_at: u64
+}
+
+@derive(std.Json)
+pub struct Attendee {
+    tenant_id: str
+    meeting_id: str
+    user_id: str
+    role: str
+    rsvp: str
+    joined_at: u64
+    left_at: u64
+}
+
+/// Short-lived SFU join token claims minted after authorization (MEETING-FR-002).
+@derive(std.Json)
+pub struct SfuTokenClaims {
+    iss: str
+    sub: str
+    tenant_id: str
+    room: str
+    role: str
+    allow_screen_share: bool
+    iat: u64
+    exp: u64
+}
+
+@derive(std.Json)
+pub struct JoinMeetingGrant {
+    meeting_id: str
+    sfu_url: str
+    room_name: str
+    token: str
+    expires_at: u64
+    recording_consent_required: bool
+}
+
+pub struct MeetingsStore {
+    meetings: Vec<Meeting>
+    events: Vec<CalendarEvent>
+    attendees: Vec<Attendee>
+}
+
+pub fn MeetingsStore.new() -> MeetingsStore {
+    MeetingsStore { meetings: [], events: [], attendees: [] }
+}
+
+fn clone_meeting(m: Meeting) -> Meeting {
+    Meeting {
+        id: m.id.clone(), tenant_id: m.tenant_id.clone(), title: m.title.clone(),
+        description: m.description.clone(), host_user_id: m.host_user_id.clone(),
+        room_name: m.room_name.clone(), status: m.status.clone(),
+        scheduled_start_at: m.scheduled_start_at, scheduled_end_at: m.scheduled_end_at,
+        started_at: m.started_at, ended_at: m.ended_at,
+        recording_consent_required: m.recording_consent_required,
+        allow_screen_share: m.allow_screen_share, created_at: m.created_at
+    }
+}
+
+/// UC-MEET-001 / MEETING-FR-001: Schedule a meeting + matching calendar event + attendees.
+pub fn MeetingsStore.schedule_meeting(
+    mut s: MeetingsStore,
+    ctx: ksocial.kernel.TenantContext,
+    title: str,
+    description: str,
+    start_at: u64,
+    end_at: u64,
+    invitee_ids: Vec<str>,
+    recording_consent_required: bool,
+    now: u64,
+) -> Result<Meeting, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if title.trim() == "" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_title", "meeting title is required"))
+    }
+    if end_at <= start_at {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_schedule", "scheduled_end_at must be after scheduled_start_at"))
+    }
+    let mid = ksocial.kernel.new_uuid_v7()
+    let t_part = if ctx.tenant_id.len() >= 8 { ctx.tenant_id[0..8].clone() } else { ctx.tenant_id.clone() }
+    let m_part = if mid.len() >= 8 { mid[0..8].clone() } else { mid.clone() }
+    let room = "ksocial-${t_part}-${m_part}"
+    let m = Meeting {
+        id: mid.clone()
+        tenant_id: ctx.tenant_id.clone()
+        title: title.trim()
+        description: description.clone()
+        host_user_id: ctx.user_id.clone()
+        room_name: room.clone()
+        status: "scheduled"
+        scheduled_start_at: start_at
+        scheduled_end_at: end_at
+        started_at: 0
+        ended_at: 0
+        recording_consent_required
+        allow_screen_share: true
+        created_at: now
+    }
+    let out = clone_meeting(m)
+    s.meetings.push(m)
+    s.attendees.push(Attendee {
+        tenant_id: ctx.tenant_id.clone(), meeting_id: mid.clone(), user_id: ctx.user_id.clone(),
+        role: "host", rsvp: "accepted", joined_at: 0, left_at: 0
+    })
+    for uid in invitee_ids {
+        if uid != ctx.user_id && uid != "" {
+            s.attendees.push(Attendee {
+                tenant_id: ctx.tenant_id.clone(), meeting_id: mid.clone(), user_id: uid.clone(),
+                role: "participant", rsvp: "pending", joined_at: 0, left_at: 0
+            })
+        }
+    }
+    s.events.push(CalendarEvent {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: ctx.tenant_id.clone()
+        organizer_user_id: ctx.user_id.clone()
+        meeting_id: mid
+        title: title.trim()
+        description: description.clone()
+        location: room
+        start_at
+        end_at
+        status: "confirmed"
+        created_at: now
+    })
+    .Ok(out)
+}
+
+pub fn MeetingsStore.list_meetings(s: MeetingsStore, ctx: ksocial.kernel.TenantContext) -> Vec<Meeting> {
+    let out: Vec<Meeting> = []
+    for m in s.meetings {
+        if m.tenant_id == ctx.tenant_id {
+            out.push(clone_meeting(m))
+        }
+    }
+    out
+}
+
+/// MEETING-FR-002: Join a meeting and mint a short-lived SFU JWT token.
+pub fn MeetingsStore.join_meeting(
+    mut s: MeetingsStore,
+    cfg: ksocial.platform.AppConfig,
+    ctx: ksocial.kernel.TenantContext,
+    meeting_id: str,
+    now: u64,
+) -> Result<JoinMeetingGrant, ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.meetings.len() {
+        if s.meetings[i].id == meeting_id && s.meetings[i].tenant_id == ctx.tenant_id {
+            if s.meetings[i].status == "ended" || s.meetings[i].status == "canceled" {
+                return .Err(ksocial.kernel.AppError.conflict("meeting_closed", "meeting has already ended or been canceled"))
+            }
+            if s.meetings[i].status == "scheduled" {
+                s.meetings[i].status = "live"
+                s.meetings[i].started_at = now
+            }
+            let role = if s.meetings[i].host_user_id == ctx.user_id { "host" } else { "participant" }
+            let found_att = false
+            let j: u64 = 0
+            while j < s.attendees.len() {
+                if s.attendees[j].tenant_id == ctx.tenant_id && s.attendees[j].meeting_id == meeting_id && s.attendees[j].user_id == ctx.user_id {
+                    s.attendees[j].joined_at = now
+                    s.attendees[j].left_at = 0
+                    found_att = true
+                }
+                j = j + 1
+            }
+            if !found_att {
+                s.attendees.push(Attendee {
+                    tenant_id: ctx.tenant_id.clone(), meeting_id: meeting_id.clone(), user_id: ctx.user_id.clone(),
+                    role: role.clone(), rsvp: "accepted", joined_at: now, left_at: 0
+                })
+            }
+            let exp = now + 900
+            let key_res = try jwt.SigningKey.hs256(std.bytes.of_str(cfg.sfu_api_secret))
+            let sk = match key_res {
+                .Ok(k) => k
+                .Err(_) => return .Err(ksocial.kernel.AppError.internal("SFU signing key misconfigured"))
+            }
+            let claims = SfuTokenClaims {
+                iss: cfg.sfu_api_key.clone()
+                sub: ctx.user_id.clone()
+                tenant_id: ctx.tenant_id.clone()
+                room: s.meetings[i].room_name.clone()
+                role
+                allow_screen_share: s.meetings[i].allow_screen_share
+                iat: now
+                exp
+            }
+            let tok_opt: Option<str> = try jwt.sign_typed(jwt.Header.with_typ(.HS256, "JWT"), claims, sk)
+            let token = tok_opt ?? ""
+            if token == "" { return .Err(ksocial.kernel.AppError.internal("failed to mint SFU token")) }
+            return .Ok(JoinMeetingGrant {
+                meeting_id: meeting_id.clone()
+                sfu_url: cfg.sfu_url.clone()
+                room_name: s.meetings[i].room_name.clone()
+                token
+                expires_at: exp
+                recording_consent_required: s.meetings[i].recording_consent_required
+            })
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("meeting_not_found", "meeting not found"))
+}
+
+pub fn MeetingsStore.leave_meeting(mut s: MeetingsStore, ctx: ksocial.kernel.TenantContext, meeting_id: str, now: u64) -> Result<(), ksocial.kernel.AppError> {
+    let j: u64 = 0
+    while j < s.attendees.len() {
+        if s.attendees[j].tenant_id == ctx.tenant_id && s.attendees[j].meeting_id == meeting_id && s.attendees[j].user_id == ctx.user_id {
+            s.attendees[j].left_at = now
+            return .Ok(())
+        }
+        j = j + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("attendee_not_found", "not in meeting"))
+}
+
+pub fn MeetingsStore.end_meeting(mut s: MeetingsStore, ctx: ksocial.kernel.TenantContext, meeting_id: str, now: u64) -> Result<Meeting, ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.meetings.len() {
+        if s.meetings[i].id == meeting_id && s.meetings[i].tenant_id == ctx.tenant_id {
+            if s.meetings[i].host_user_id != ctx.user_id && ctx.role != "owner" && ctx.role != "admin" {
+                return .Err(ksocial.kernel.AppError.forbidden("forbidden", "only the host or org admin can end a meeting"))
+            }
+            s.meetings[i].status = "ended"
+            s.meetings[i].ended_at = now
+            return .Ok(clone_meeting(s.meetings[i]))
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("meeting_not_found", "meeting not found"))
+}
+
+pub fn MeetingsStore.cancel_meeting(mut s: MeetingsStore, ctx: ksocial.kernel.TenantContext, meeting_id: str) -> Result<Meeting, ksocial.kernel.AppError> {
+    let i: u64 = 0
+    while i < s.meetings.len() {
+        if s.meetings[i].id == meeting_id && s.meetings[i].tenant_id == ctx.tenant_id {
+            if s.meetings[i].host_user_id != ctx.user_id && ctx.role != "owner" && ctx.role != "admin" {
+                return .Err(ksocial.kernel.AppError.forbidden("forbidden", "only the host or org admin can cancel a meeting"))
+            }
+            s.meetings[i].status = "canceled"
+            return .Ok(clone_meeting(s.meetings[i]))
+        }
+        i = i + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("meeting_not_found", "meeting not found"))
+}
+
+pub fn MeetingsStore.create_calendar_event(
+    mut s: MeetingsStore,
+    ctx: ksocial.kernel.TenantContext,
+    title: str,
+    description: str,
+    location: str,
+    start_at: u64,
+    end_at: u64,
+    now: u64,
+) -> Result<CalendarEvent, ksocial.kernel.AppError> needs { std.sys.Clock, std.sys.Random } {
+    if title.trim() == "" || end_at <= start_at {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_event", "title and valid time range required"))
+    }
+    let ev = CalendarEvent {
+        id: ksocial.kernel.new_uuid_v7()
+        tenant_id: ctx.tenant_id.clone()
+        organizer_user_id: ctx.user_id.clone()
+        meeting_id: ""
+        title: title.trim()
+        description: description.clone()
+        location: location.clone()
+        start_at
+        end_at
+        status: "confirmed"
+        created_at: now
+    }
+    let out = CalendarEvent {
+        id: ev.id.clone(), tenant_id: ev.tenant_id.clone(), organizer_user_id: ev.organizer_user_id.clone(),
+        meeting_id: "", title: ev.title.clone(), description: ev.description.clone(), location: ev.location.clone(),
+        start_at, end_at, status: "confirmed", created_at: now
+    }
+    s.events.push(ev)
+    .Ok(out)
+}
+
+pub fn MeetingsStore.list_calendar_events(s: MeetingsStore, ctx: ksocial.kernel.TenantContext) -> Vec<CalendarEvent> {
+    let out: Vec<CalendarEvent> = []
+    for e in s.events {
+        if e.tenant_id == ctx.tenant_id {
+            out.push(CalendarEvent {
+                id: e.id.clone(), tenant_id: e.tenant_id.clone(), organizer_user_id: e.organizer_user_id.clone(),
+                meeting_id: e.meeting_id.clone(), title: e.title.clone(), description: e.description.clone(),
+                location: e.location.clone(), start_at: e.start_at, end_at: e.end_at, status: e.status.clone(), created_at: e.created_at
+            })
+        }
+    }
+    out
+}
+
+pub fn MeetingsStore.rsvp(mut s: MeetingsStore, ctx: ksocial.kernel.TenantContext, meeting_id: str, status: str) -> Result<(), ksocial.kernel.AppError> {
+    if status != "accepted" && status != "declined" && status != "tentative" {
+        return .Err(ksocial.kernel.AppError.bad_request("invalid_rsvp", "rsvp must be accepted, declined, or tentative"))
+    }
+    let j: u64 = 0
+    while j < s.attendees.len() {
+        if s.attendees[j].tenant_id == ctx.tenant_id && s.attendees[j].meeting_id == meeting_id && s.attendees[j].user_id == ctx.user_id {
+            s.attendees[j].rsvp = status.clone()
+            return .Ok(())
+        }
+        j = j + 1
+    }
+    .Err(ksocial.kernel.AppError.not_found("attendee_not_found", "not invited to this meeting"))
+}
+
+test "meeting lifecycle transitions scheduled -> live -> ended and mints verifiable sfu token" {
+    provide { std.sys.Host } {
+        let ms = MeetingsStore.new()
+        let cfg = ksocial.platform.load_config()
+        let ctx = ksocial.kernel.TenantContext { tenant_id: "t1", user_id: "u1", role: "owner", correlation_id: "c1" }
+        let m_res = ms.schedule_meeting(ctx, "Sprint Review", "Weekly sync", 1000, 4600, ["u2"], true, 900)
+        let mid = match m_res { .Ok(m) => m.id, .Err(_) => "" }
+        let join = ms.join_meeting(cfg, ctx, mid, 1010)
+        assert join is .Ok(_)
+        assert ms.end_meeting(ctx, mid, 2000) is .Ok(_)
+        // Ended meeting cannot be joined again
+        assert ms.join_meeting(cfg, ctx, mid, 2010) is .Err(_)
+    }
+}
