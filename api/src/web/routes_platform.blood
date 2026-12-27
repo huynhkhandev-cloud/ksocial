@@ -1,0 +1,474 @@
+namespace ksocial.web
+
+// ---- Notifications Routes ----
+
+pub fn route_list_notifications(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let q = raw_query_str(req)
+    let page = ksocial.kernel.parse_page_params(q, 100)
+    let unread_only = (ksocial.kernel.query_param(q, "unread") ?? "") == "true"
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+            let unread = s.notifications.unread_count(user.id)
+            let list = s.notifications.list_for_user(user.id, unread_only, page.limit)
+            return Result.Ok(NotificationsResponse { unread_count: unread, notifications: list })
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_mark_notif_read(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let nid = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+            return s.notifications.mark_read(user.id, nid, now)
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res { .Ok(_) => ok_json(200, OkMessage { status: "read" }, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_mark_all_notifs_read(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+            let _n = s.notifications.mark_all_read(user.id, now)
+            return Result.Ok(OkMessage { status: "all_read" })
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+// ---- Permission-Filtered Search Route ----
+
+pub fn route_search(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let q = raw_query_str(req)
+    let term = ksocial.kernel.query_param(q, "q") ?? ""
+    let scope = ksocial.kernel.query_param(q, "scope") ?? "all"
+    let page = ksocial.kernel.parse_page_params(q, 50)
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "search:read", cid, now)?
+            let hits = ksocial.search.search_tenant(ctx, term, scope, s.messaging, s.files, s.meetings, s.ai, page.limit)
+            Result.Ok(SearchResponse { hits })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+// ---- AI Platform Routes ----
+
+pub fn route_ai_models(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "ai:use", cid, now)?
+            Result.Ok(AiModelsResponse { models: s.ai.list_models() })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_ai_chat(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<AiChatRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "model_id and prompt required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "ai:use", cid, now)?
+            let ans = ksocial.ai.ask_assistant(mut s.ai, cfg, ctx, s.messaging, body.model_id, body.prompt, body.request_id, body.use_rag, now)?
+            s.billing.increment_usage(ctx.tenant_id, "ai_tokens", "current", ans.input_tokens + ans.output_tokens)
+            Result.Ok(ans)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_add_knowledge(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<AddKnowledgeRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "title, content, visibility required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "ai:use", cid, now)?
+            Result.Ok(s.ai.add_knowledge_document(ctx, body.visibility, body.scope_resource_id, body.title, body.content, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(d) => ok_json(201, d, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_knowledge(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "ai:use", cid, now)?
+            let readable = s.messaging.readable_conversation_ids(ctx)
+            Result.Ok(KnowledgeListResponse { documents: s.ai.permitted_documents(ctx, readable, "") })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_ai_usage(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "ai:use", cid, now)?
+            Result.Ok(AiUsageResponse { usage: s.ai.list_usage(ctx, 100) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_ai_quota(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "ai:use", cid, now)?
+            Result.Ok(s.ai.get_or_create_quota(ctx.tenant_id, 100000, now))
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+// ---- Billing & SePay Webhook Routes ----
+
+pub fn route_list_plans(shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response {
+    let plans = std.sync.Shared.with_mutex(shared, { s => s.billing.list_plans() })
+    ok_json(200, PlansResponse { plans }, cid)
+}
+
+pub fn route_get_subscription(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_billing", cid, now)?
+            if s.billing.get_subscription(ctx.tenant_id) is .Some(sub) {
+                return Result.Ok(sub)
+            }
+            fail ksocial.kernel.AppError.not_found("subscription_not_found", "no subscription found")
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_subscribe(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<SubscribeRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "plan_code required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_billing", cid, now)?
+            let (sub, inv_opt) = s.billing.subscribe(ctx.tenant_id, body.plan_code, now)?
+            let pcode = if inv_opt is .Some(inv) { inv.payment_code.clone() } else { "" }
+            let amt = if inv_opt is .Some(inv) { inv.amount } else { 0 }
+            s.audit.append(ctx.tenant_id, ctx.user_id, "billing.subscription.updated", "subscription", sub.id, "succeeded", "", cid, ip_h, body.plan_code, now)
+            Result.Ok(SubscribeResponse { subscription: sub, payment_code: pcode, invoice_amount: amt })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(201, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_cancel_subscription(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_billing", cid, now)?
+            let sub = s.billing.cancel_subscription(ctx.tenant_id, now)?
+            s.audit.append(ctx.tenant_id, ctx.user_id, "billing.subscription.canceled", "subscription", sub.id, "succeeded", "", cid, ip_h, "", now)
+            Result.Ok(sub)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_invoices(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_billing", cid, now)?
+            Result.Ok(InvoicesResponse { invoices: s.billing.list_invoices(ctx.tenant_id) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_billing_usage(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_billing", cid, now)?
+            Result.Ok(BillingUsageResponse { usage: s.billing.list_usage(ctx.tenant_id) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+/// POST /v1/webhooks/sepay (BILLING-FR-001..003; returns HTTP 200 `{"success": true}` per SePay spec).
+pub fn route_sepay_webhook(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+    let auth_hdr = req.header("Authorization")
+    let hmac_hdr = req.header("X-SePay-Signature")
+    if !ksocial.billing.verify_sepay_auth(cfg, auth_hdr, hmac_hdr, raw_body) {
+        return err_resp(ksocial.kernel.AppError.unauthorized("webhook_unauthorized", "invalid SePay webhook signature"), cid)
+    }
+    let parsed: Option<ksocial.billing.SePayWebhookPayload> = try std.json.decode<ksocial.billing.SePayWebhookPayload>(raw_body)
+    let payload = match parsed {
+        .Some(p) => p
+        .None => return err_resp(ksocial.kernel.AppError.bad_request("invalid_payload", "malformed SePay webhook payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let outcome = s.billing.process_sepay_webhook(payload, now)?
+            s.audit.append("", "sepay_webhook", "billing.webhook.processed", "webhook_event", "${payload.id}", "succeeded", outcome, cid, ip_h, payload.code, now)
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+    })
+    match res {
+        .Ok(_) => ok_json(200, ksocial.billing.SePayWebhookAck { success: true }, cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+// ---- Org Audit Route ----
+
+pub fn route_org_audit_logs(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let page = ksocial.kernel.parse_page_params(raw_query_str(req), 100)
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:view_audit", cid, now)?
+            Result.Ok(AuditLogsResponse { logs: s.audit.list_for_tenant(ctx.tenant_id, page.limit) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+// ---- Platform Admin Console Routes (/console/v1/*) ----
+
+pub fn route_console_toggle_provider(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let pkey = req.param(0) ?? ""
+    let body = match (try req.json<ToggleProviderRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "enabled bool required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_sess, admin) = authorize_console(mut s, cfg, req, "platform:manage_providers", now)?
+            let kept: Vec<str> = []
+            for k in s.disabled_global_providers {
+                if k != pkey { kept.push(k.clone()) }
+            }
+            if !body.enabled { kept.push(pkey.clone()) }
+            s.disabled_global_providers = kept
+            s.audit.append("", admin.id, "platform.provider.toggled", "identity_provider", pkey, "succeeded", "", cid, ip_h, if body.enabled { "enabled" } else { "disabled" }, now)
+            Result.Ok(OkMessage { status: if body.enabled { "enabled" } else { "disabled" } })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_console_security_events(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let page = ksocial.kernel.parse_page_params(raw_query_str(req), 100)
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_sess, _admin) = authorize_console(mut s, cfg, req, "platform:view_security_events", now)?
+            let out: Vec<ksocial.identity.AuthAuditEvent> = []
+            let i: u64 = s.identity.audit_events.len()
+            while i > 0 && out.len() < page.limit {
+                i = i - 1
+                let e = s.identity.audit_events[i]
+                out.push(ksocial.identity.AuthAuditEvent {
+                    id: e.id.clone(), at: e.at, event_type: e.event_type.clone(), result: e.result.clone(),
+                    reason: e.reason.clone(), user_id: e.user_id.clone(), organization_id: e.organization_id.clone(),
+                    provider_key: e.provider_key.clone(), ip_hash: e.ip_hash.clone(), user_agent: e.user_agent.clone(),
+                    correlation_id: e.correlation_id.clone(), actor_id: e.actor_id.clone(), detail: e.detail.clone()
+                })
+            }
+            Result.Ok(SecurityActivityResponse { events: out })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_console_create_plan(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let body = match (try req.json<CreatePlanRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid plan payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_sess, admin) = authorize_console(mut s, cfg, req, "platform:manage_plans", now)?
+            let p = s.billing.create_plan(body.code, body.name, body.price_amount, body.max_seats, body.max_storage_mb, body.monthly_ai_tokens, body.sso_enabled)?
+            s.audit.append("", admin.id, "platform.plan.created", "plan", p.id, "succeeded", "", cid, ip_h, p.code, now)
+            Result.Ok(p)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(201, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_console_reconciliation(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_sess, _admin) = authorize_console(mut s, cfg, req, "platform:manage_billing", now)?
+            Result.Ok(ReconciliationResponse { items: s.billing.list_reconciliation() })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_console_refund(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let body = match (try req.json<RefundRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "payment_id required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_sess, admin) = authorize_console(mut s, cfg, req, "platform:manage_billing", now)?
+            let pay = s.billing.record_manual_refund(body.payment_id)?
+            s.audit.append(pay.tenant_id, admin.id, "billing.refund.recorded", "payment", pay.id, "succeeded", "", cid, ip_h, "", now)
+            Result.Ok(pay)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_console_upsert_ai_provider(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let body = match (try req.json<UpsertAiProviderRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid AI provider payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_sess, admin) = authorize_console(mut s, cfg, req, "platform:manage_ai", now)?
+            let v = s.ai.upsert_provider(cfg, body.key, body.display_name, body.base_url, body.api_key, body.status, now)?
+            s.audit.append("", admin.id, "platform.ai_provider.upserted", "ai_provider", v.id, "succeeded", "", cid, ip_h, body.key, now)
+            Result.Ok(v)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_console_list_flags(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_sess, _admin) = authorize_console(mut s, cfg, req, "platform:manage_flags", now)?
+            Result.Ok(FlagsResponse { flags: s.platform_admin.list_flags() })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_console_upsert_flag(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let key = req.param(0) ?? ""
+    let body = match (try req.json<UpsertFlagRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid flag payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_sess, admin) = authorize_console(mut s, cfg, req, "platform:manage_flags", now)?
+            let f = s.platform_admin.upsert_flag(key, body.enabled, body.description, body.rollout_percent, admin.id, now)?
+            s.audit.append("", admin.id, "platform.flag.updated", "feature_flag", key, "succeeded", "", cid, ip_h, "", now)
+            Result.Ok(f)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_console_create_support_grant(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let body = match (try req.json<CreateSupportGrantRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid support grant payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_sess, admin) = authorize_console(mut s, cfg, req, "platform:grant_support", now)?
+            let g = s.platform_admin.create_support_grant(body.tenant_id, admin.id, body.approved_by_user_id, body.reason, body.duration_seconds, now)?
+            s.audit.append(body.tenant_id, admin.id, "platform.support_grant.created", "support_grant", g.id, "succeeded", "", cid, ip_h, body.reason, now)
+            Result.Ok(g)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(201, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_console_audit_logs(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let page = ksocial.kernel.parse_page_params(raw_query_str(req), 100)
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (_sess, _admin) = authorize_console(mut s, cfg, req, "platform:view_audit", now)?
+            Result.Ok(AuditLogsResponse { logs: s.audit.list_all(page.limit) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}

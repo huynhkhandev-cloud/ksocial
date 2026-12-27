@@ -1,0 +1,277 @@
+openapi: 3.1.0
+info:
+  title: KSocial Platform API
+  version: 0.1.0
+  description: >
+    Modular-monolith REST & Realtime API for KSocial (Blood + PostgreSQL 16 with RLS).
+    Supports Unified Identity (Password Argon2id, Google OIDC, KAuth OIDC, Enterprise Org SSO),
+    Multi-Tenant Organizations, RBAC, Profiles, Messaging, Presence/SSE, Meetings/SFU,
+    External Mailbox Sync, Presigned File Storage, Notifications, Permission-Filtered Search,
+    AI Platform/RAG with Metering, SePay Billing, Append-Only Audit, and Platform Console.
+servers:
+  - url: http://localhost:8080
+    description: Local development API
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-ksocial_session
+    consoleCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-ksocial_console
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    sepayApiKey:
+      type: apiKey
+      in: header
+      name: Authorization
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, correlationId, details]
+          properties:
+            code: { type: string }
+            message: { type: string }
+            correlationId: { type: string }
+            details:
+              type: array
+              items:
+                type: object
+                properties:
+                  field: { type: string }
+                  issue: { type: string }
+paths:
+  /healthz:
+    get: { summary: Liveness probe, responses: { '200': { description: OK } } }
+  /readyz:
+    get: { summary: Readiness probe, responses: { '200': { description: Ready } } }
+
+  # Identity & Authentication (#1..21)
+  /v1/auth/providers:
+    get: { tags: [Identity], summary: List enabled global OIDC providers, responses: { '200': { description: OK } } }
+  /v1/auth/discover:
+    post: { tags: [Identity], summary: Uniform sign-in method discovery with verified org SSO hint, responses: { '200': { description: OK } } }
+  /v1/auth/register:
+    post: { tags: [Identity], summary: Register with email and password (neutral 202 response), responses: { '202': { description: Accepted } } }
+  /v1/auth/email/verify:
+    post: { tags: [Identity], summary: Verify email address with single-use token, responses: { '200': { description: Verified } } }
+  /v1/auth/login:
+    post: { tags: [Identity], summary: Sign in with email and password, responses: { '200': { description: Signed in } } }
+  /v1/auth/logout:
+    post: { tags: [Identity], summary: Revoke current session and clear cookies, responses: { '204': { description: No Content } } }
+  /v1/auth/refresh:
+    post: { tags: [Identity], summary: Rotate refresh token with family reuse detection, responses: { '200': { description: Rotated } } }
+  /v1/auth/password/forgot:
+    post: { tags: [Identity], summary: Request password reset email (always 202), responses: { '202': { description: Accepted } } }
+  /v1/auth/password/reset:
+    post: { tags: [Identity], summary: Reset password with single-use token and revoke all sessions, responses: { '200': { description: Reset } } }
+  /v1/auth/providers/{provider}/start:
+    post: { tags: [Identity], summary: Start Google or KAuth OIDC PKCE S256 login flow, responses: { '200': { description: Authorization URL } } }
+  /v1/auth/providers/{provider}/callback:
+    get: { tags: [Identity], summary: Complete OIDC callback (code exchange, JWKS verify, identity resolution), responses: { '302': { description: Redirect with session cookie } } }
+  /v1/auth/orgs/{orgSlug}/sso/start:
+    post: { tags: [Identity], summary: Start organization OIDC SSO login, responses: { '200': { description: Authorization URL } } }
+  /v1/auth/orgs/{orgSlug}/sso/callback:
+    get: { tags: [Identity], summary: Complete organization OIDC SSO callback, responses: { '302': { description: Redirect with org SSO session } } }
+
+  # Account Security & Profiles
+  /v1/me:
+    get: { tags: [Account], summary: Get current authenticated user, responses: { '200': { description: OK } } }
+  /v1/me/identities:
+    get: { tags: [Account], summary: List linked sign-in methods, responses: { '200': { description: OK } } }
+  /v1/me/identities/{provider}/link/start:
+    post: { tags: [Account], summary: Start account linking flow (requires recent auth), responses: { '200': { description: Authorization URL } } }
+  /v1/me/identities/{provider}/link/callback:
+    get: { tags: [Account], summary: Complete account linking callback, responses: { '200': { description: Linked } } }
+  /v1/me/identities/{identityId}:
+    delete: { tags: [Account], summary: Unlink sign-in provider (last-method & org-policy protected), responses: { '204': { description: Unlinked } } }
+  /v1/me/sessions:
+    get: { tags: [Account], summary: List active sessions, responses: { '200': { description: OK } } }
+  /v1/me/sessions/{sessionId}:
+    delete: { tags: [Account], summary: Revoke a specific session (requires recent auth), responses: { '204': { description: Revoked } } }
+  /v1/me/sessions/revoke-others:
+    post: { tags: [Account], summary: Revoke all other active sessions, responses: { '200': { description: Revoked } } }
+  /v1/me/password:
+    post: { tags: [Account], summary: Change or set password (requires recent auth), responses: { '200': { description: Updated } } }
+  /v1/me/security-activity:
+    get: { tags: [Account], summary: List caller authentication audit events, responses: { '200': { description: OK } } }
+  /v1/me/profile:
+    get: { tags: [Profiles], summary: Get own profile, responses: { '200': { description: OK } } }
+    patch: { tags: [Profiles], summary: Update own profile, responses: { '200': { description: Updated } } }
+  /v1/me/preferences:
+    get: { tags: [Profiles], summary: Get own preferences, responses: { '200': { description: OK } } }
+    patch: { tags: [Profiles], summary: Update own preferences, responses: { '200': { description: Updated } } }
+
+  # Organizations, SSO & RBAC
+  /v1/orgs:
+    post: { tags: [Organizations], summary: Create organization, responses: { '201': { description: Created } } }
+    get: { tags: [Organizations], summary: List caller organizations, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/members:
+    get: { tags: [Organizations], summary: List organization members, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/members/{userId}:
+    patch: { tags: [Organizations], summary: Update member role (last-owner protected), responses: { '200': { description: Updated } } }
+    delete: { tags: [Organizations], summary: Remove member (last-owner protected), responses: { '204': { description: Removed } } }
+  /v1/orgs/{orgId}/invitations:
+    post: { tags: [Organizations], summary: Create one-time organization invitation, responses: { '201': { description: Created } } }
+  /v1/invitations/accept:
+    post: { tags: [Organizations], summary: Accept invitation with verified email match, responses: { '200': { description: Accepted } } }
+  /v1/orgs/{orgId}/domains:
+    post: { tags: [Organizations], summary: Add organization domain for DNS TXT verification, responses: { '201': { description: Created } } }
+    get: { tags: [Organizations], summary: List organization domains, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/domains/{domainId}/verify:
+    post: { tags: [Organizations], summary: Verify organization domain DNS TXT challenge, responses: { '200': { description: Verified } } }
+  /v1/orgs/{orgId}/sso/providers:
+    post: { tags: [Organizations], summary: Create organization OIDC IdP (SSRF-checked, encrypted secret), responses: { '201': { description: Created } } }
+    get: { tags: [Organizations], summary: List organization OIDC IdPs (redacted view), responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/sso/providers/{idpId}/test:
+    post: { tags: [Organizations], summary: Mark organization IdP test passed, responses: { '200': { description: Tested } } }
+  /v1/orgs/{orgId}/sso/providers/{idpId}/activate:
+    post: { tags: [Organizations], summary: Activate tested organization IdP, responses: { '200': { description: Activated } } }
+  /v1/orgs/{orgId}/sso/providers/{idpId}/rotate-secret:
+    post: { tags: [Organizations], summary: Rotate encrypted IdP client secret, responses: { '200': { description: Rotated } } }
+  /v1/orgs/{orgId}/sso/policy:
+    put: { tags: [Organizations], summary: Update organization SSO enforcement policy, responses: { '200': { description: Updated } } }
+  /v1/orgs/{orgId}/roles:
+    post: { tags: [Authorization], summary: Create custom organization role, responses: { '201': { description: Created } } }
+    get: { tags: [Authorization], summary: List custom organization roles, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/members/{userId}/roles:
+    post: { tags: [Authorization], summary: Assign custom role to member, responses: { '201': { description: Assigned } } }
+
+  # Messaging & Realtime
+  /v1/orgs/{orgId}/conversations:
+    post: { tags: [Messaging], summary: Create DM, group, or channel, responses: { '201': { description: Created } } }
+    get: { tags: [Messaging], summary: List readable conversations, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/conversations/{convId}/members:
+    post: { tags: [Messaging], summary: Add member to conversation, responses: { '200': { description: Added } } }
+  /v1/orgs/{orgId}/conversations/{convId}/members/{userId}:
+    delete: { tags: [Messaging], summary: Remove member from conversation, responses: { '204': { description: Removed } } }
+  /v1/orgs/{orgId}/conversations/{convId}/messages:
+    post: { tags: [Messaging], summary: Send sequenced message with clientMessageId dedupe, responses: { '201': { description: Created } } }
+    get: { tags: [Messaging], summary: List or backfill messages (?afterSeq=), responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/conversations/{convId}/messages/{msgId}:
+    patch: { tags: [Messaging], summary: Edit own message, responses: { '200': { description: Updated } } }
+    delete: { tags: [Messaging], summary: Soft-delete message, responses: { '204': { description: Deleted } } }
+  /v1/orgs/{orgId}/conversations/{convId}/messages/{msgId}/reactions:
+    post: { tags: [Messaging], summary: Add emoji reaction, responses: { '201': { description: Created } } }
+  /v1/orgs/{orgId}/conversations/{convId}/messages/{msgId}/reactions/{emoji}:
+    delete: { tags: [Messaging], summary: Remove emoji reaction, responses: { '204': { description: Removed } } }
+  /v1/orgs/{orgId}/conversations/{convId}/read:
+    put: { tags: [Messaging], summary: Advance lastReadSeq read receipt, responses: { '200': { description: Updated } } }
+  /v1/orgs/{orgId}/presence:
+    put: { tags: [Realtime], summary: Update ephemeral user presence, responses: { '200': { description: Updated } } }
+    get: { tags: [Realtime], summary: List active tenant presence, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/conversations/{convId}/typing:
+    post: { tags: [Realtime], summary: Publish ephemeral typing indicator, responses: { '204': { description: Published } } }
+  /v1/orgs/{orgId}/realtime/events:
+    get: { tags: [Realtime], summary: SSE realtime event stream filtered by membership, responses: { '200': { description: text/event-stream } } }
+
+  # Meetings, Mail & Files
+  /v1/orgs/{orgId}/meetings:
+    post: { tags: [Meetings], summary: Schedule meeting and calendar event, responses: { '201': { description: Created } } }
+    get: { tags: [Meetings], summary: List organization meetings, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/meetings/{meetingId}/join:
+    post: { tags: [Meetings], summary: Authorize and mint short-lived SFU join token, responses: { '200': { description: Join grant } } }
+  /v1/orgs/{orgId}/meetings/{meetingId}/leave:
+    post: { tags: [Meetings], summary: Record participant departure, responses: { '204': { description: Left } } }
+  /v1/orgs/{orgId}/meetings/{meetingId}/end:
+    post: { tags: [Meetings], summary: End meeting (host/admin), responses: { '200': { description: Ended } } }
+  /v1/orgs/{orgId}/meetings/{meetingId}/cancel:
+    post: { tags: [Meetings], summary: Cancel meeting (host/admin), responses: { '200': { description: Canceled } } }
+  /v1/orgs/{orgId}/meetings/{meetingId}/rsvp:
+    put: { tags: [Meetings], summary: Update meeting RSVP status, responses: { '200': { description: Updated } } }
+  /v1/orgs/{orgId}/calendar/events:
+    post: { tags: [Meetings], summary: Create calendar event, responses: { '201': { description: Created } } }
+    get: { tags: [Meetings], summary: List calendar events, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/mail/accounts/connect:
+    post: { tags: [Mail], summary: Connect external mailbox (separate OAuth consent), responses: { '201': { description: Connected } } }
+  /v1/orgs/{orgId}/mail/accounts:
+    get: { tags: [Mail], summary: List connected mailboxes, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/mail/accounts/{accountId}:
+    delete: { tags: [Mail], summary: Disconnect and revoke mailbox credentials, responses: { '204': { description: Disconnected } } }
+  /v1/orgs/{orgId}/mail/accounts/{accountId}/sync:
+    post: { tags: [Mail], summary: Incremental mailbox sync, responses: { '200': { description: Synced } } }
+  /v1/orgs/{orgId}/mail/messages:
+    get: { tags: [Mail], summary: List synced messages, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/mail/drafts:
+    post: { tags: [Mail], summary: Create mail draft, responses: { '201': { description: Created } } }
+  /v1/orgs/{orgId}/mail/drafts/{draftId}/send:
+    post: { tags: [Mail], summary: Queue draft for outbound delivery, responses: { '200': { description: Sent } } }
+  /v1/orgs/{orgId}/files/upload-url:
+    post: { tags: [Files], summary: Request HMAC-signed presigned upload URL, responses: { '201': { description: Presigned upload } } }
+  /v1/orgs/{orgId}/files/{fileId}/complete:
+    post: { tags: [Files], summary: Complete file upload and link resource, responses: { '200': { description: Ready } } }
+  /v1/orgs/{orgId}/files:
+    get: { tags: [Files], summary: List tenant files, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/files/{fileId}/download-url:
+    get: { tags: [Files], summary: Request signed download URL (blocks quarantined files), responses: { '200': { description: Presigned download } } }
+  /v1/orgs/{orgId}/files/{fileId}:
+    delete: { tags: [Files], summary: Soft-delete file, responses: { '204': { description: Deleted } } }
+
+  # Notifications, Search, AI, Billing & Audit
+  /v1/notifications:
+    get: { tags: [Notifications], summary: List caller notifications and unread count, responses: { '200': { description: OK } } }
+  /v1/notifications/{notifId}/read:
+    post: { tags: [Notifications], summary: Mark notification read, responses: { '200': { description: Read } } }
+  /v1/notifications/read-all:
+    post: { tags: [Notifications], summary: Mark all notifications read, responses: { '200': { description: Read } } }
+  /v1/orgs/{orgId}/search:
+    get: { tags: [Search], summary: Permission-filtered full-text search, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/ai/models:
+    get: { tags: [AI], summary: List active AI models, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/ai/chat:
+    post: { tags: [AI], summary: Ask assistant with permission-filtered RAG and quota metering, responses: { '200': { description: Answer } } }
+  /v1/orgs/{orgId}/ai/knowledge:
+    post: { tags: [AI], summary: Add tenant/conversation/private knowledge document, responses: { '201': { description: Created } } }
+    get: { tags: [AI], summary: List caller-permitted knowledge documents, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/ai/usage:
+    get: { tags: [AI], summary: List AI usage metering events, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/ai/quota:
+    get: { tags: [AI], summary: Get organization AI token quota, responses: { '200': { description: OK } } }
+  /v1/billing/plans:
+    get: { tags: [Billing], summary: List active subscription plans, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/billing/subscription:
+    get: { tags: [Billing], summary: Get active organization subscription, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/billing/subscriptions:
+    post: { tags: [Billing], summary: Subscribe or upgrade plan (generates SePay invoice code), responses: { '201': { description: Subscribed } } }
+  /v1/orgs/{orgId}/billing/subscriptions/cancel:
+    post: { tags: [Billing], summary: Cancel organization subscription, responses: { '200': { description: Canceled } } }
+  /v1/orgs/{orgId}/billing/invoices:
+    get: { tags: [Billing], summary: List organization invoices, responses: { '200': { description: OK } } }
+  /v1/orgs/{orgId}/billing/usage:
+    get: { tags: [Billing], summary: List tenant billing usage counters, responses: { '200': { description: OK } } }
+  /v1/webhooks/sepay:
+    post: { tags: [Billing], summary: SePay verified, idempotent bank transfer webhook, responses: { '200': { description: '{"success": true}' } } }
+  /v1/orgs/{orgId}/audit-logs:
+    get: { tags: [Audit], summary: View organization append-only audit logs, responses: { '200': { description: OK } } }
+
+  # Platform Admin Console (/console/v1/*)
+  /console/v1/auth/login:
+    post: { tags: [Console], summary: Sign in to platform console (SameSite=Strict, audience=console), responses: { '200': { description: Signed in } } }
+  /console/v1/identity/providers/{provider}:
+    patch: { tags: [Console], summary: Enable or disable global OIDC provider, responses: { '200': { description: Updated } } }
+  /console/v1/identity/security-events:
+    get: { tags: [Console], summary: Review global authentication security events (no secrets/credentials), responses: { '200': { description: OK } } }
+  /console/v1/billing/plans:
+    post: { tags: [Console], summary: Create versioned subscription plan, responses: { '201': { description: Created } } }
+  /console/v1/billing/reconciliation:
+    get: { tags: [Console], summary: View SePay payment mismatch reconciliation queue, responses: { '200': { description: OK } } }
+  /console/v1/billing/refunds:
+    post: { tags: [Console], summary: Record manual bank transfer refund with audit entry, responses: { '200': { description: Refunded } } }
+  /console/v1/ai/providers:
+    post: { tags: [Console], summary: Register or update encrypted AI provider configuration, responses: { '200': { description: Updated } } }
+  /console/v1/feature-flags:
+    get: { tags: [Console], summary: List platform feature flags, responses: { '200': { description: OK } } }
+  /console/v1/feature-flags/{key}:
+    put: { tags: [Console], summary: Create or update platform feature flag, responses: { '200': { description: Updated } } }
+  /console/v1/support-grants:
+    post: { tags: [Console], summary: Create dual-approved time-boxed tenant support grant, responses: { '201': { description: Created } } }
+  /console/v1/audit-logs:
+    get: { tags: [Console], summary: View cross-domain platform audit log, responses: { '200': { description: OK } } }

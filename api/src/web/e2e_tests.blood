@@ -1,0 +1,163 @@
+namespace ksocial.web
+
+fn auth_json(cookie_pair: str) -> str {
+    "Content-Type: application/json\r\nCookie: ${cookie_pair}\r\n"
+}
+
+fn register_and_login(email: str, password: str, display_name: str) -> str needs { http.App } {
+    let _r = http.call(.Post, "/v1/auth/register", "Content-Type: application/json\r\n", "{\"email\":\"${email}\",\"password\":\"${password}\",\"display_name\":\"${display_name}\"}")
+    let login = http.call(.Post, "/v1/auth/login", "Content-Type: application/json\r\n", "{\"email\":\"${email}\",\"password\":\"${password}\"}")
+    assert login.status == 200
+    let cookie = login.header("Set-Cookie") ?? ""
+    cookie.split(";")[0].clone()
+}
+
+fn body_text(res: http.Response) -> str {
+    match res.body {
+        .Text(t) => t.clone()
+        .Bytes(b) => std.text.from_utf8_slice(b) ?? ""
+        _ => ""
+    }
+}
+
+test "e2e csrf origin guard and correlation id echo" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), App.Ksocial } {
+        let evil = http.call(.Post, "/v1/auth/discover", "Content-Type: application/json\r\nOrigin: https://evil.example\r\n", r#"{"email":"a@example.com"}"#)
+        assert evil.status == 403
+        assert evil.header("X-Correlation-Id") is .Some(_)
+
+        let ok = http.call(.Post, "/v1/auth/discover", "Content-Type: application/json\r\nX-Correlation-Id: cor-custom-1\r\nOrigin: http://localhost:5173\r\n", r#"{"email":"a@example.com"}"#)
+        assert ok.status == 200
+        assert ok.header("X-Correlation-Id") == Option.Some("cor-custom-1")
+    }
+}
+
+test "e2e account security: sessions, identities, password change, security activity, profiles" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), App.Ksocial } {
+        let cookie = register_and_login("sec@example.com", "correct horse battery staple", "Sec User")
+        let idents = http.call(.Get, "/v1/me/identities", auth_json(cookie))
+        assert idents.status == 200 && body_text(idents).contains("\"has_password\":true")
+
+        let sess = http.call(.Get, "/v1/me/sessions", auth_json(cookie))
+        assert sess.status == 200 && body_text(sess).contains("\"is_current\":true")
+
+        let act = http.call(.Get, "/v1/me/security-activity", auth_json(cookie))
+        assert act.status == 200 && body_text(act).contains("auth.login.succeeded")
+
+        // Change password with recent auth succeeds
+        let chg = http.call(.Post, "/v1/me/password", auth_json(cookie), r#"{"current_password":"correct horse battery staple","new_password":"a brand new super secure passphrase"}"#)
+        assert chg.status == 200
+
+        // Profile and preferences CRUD
+        let prof = http.call(.Patch, "/v1/me/profile", auth_json(cookie), r#"{"display_name":"Sec Updated","bio":"Security Lead","title":"Staff","avatar_file_id":"","locale":"en","timezone":"UTC"}"#)
+        assert prof.status == 200 && body_text(prof).contains("Sec Updated")
+        let pref = http.call(.Patch, "/v1/me/preferences", auth_json(cookie), r#"{"theme":"dark","email_notifications":true,"push_notifications":false,"sound_enabled":true}"#)
+        assert pref.status == 200 && body_text(pref).contains("\"theme\":\"dark\"")
+    }
+}
+
+test "e2e multi-tenancy isolation, invitations, org sso, rbac, messaging, meetings, files, search, ai, and sepay billing" {
+    provide { std.sys.Host, http.Client.Stub(.empty()), App.Ksocial } {
+        let owner_c = register_and_login("owner@acme.example", "owner strong passphrase 1", "Owner")
+        let bob_c = register_and_login("bob@acme.example", "bob strong passphrase 222", "Bob")
+        let stranger_c = register_and_login("stranger@other.example", "stranger strong passphrase", "Stranger")
+
+        // 1. Create Organization
+        let org_res = http.call(.Post, "/v1/orgs", auth_json(owner_c), r#"{"slug":"acme","name":"Acme Corp"}"#)
+        assert org_res.status == 201
+        let org = std.json.decode<ksocial.organizations.Organization>(body_text(org_res))?
+        let oid = org.id
+
+        // T-AZ-001: Cross-tenant stranger cannot access org members or conversations
+        assert http.call(.Get, "/v1/orgs/${oid}/members", auth_json(stranger_c)).status == 403
+        assert http.call(.Get, "/v1/orgs/${oid}/conversations", auth_json(stranger_c)).status == 403
+
+        // 2. Invite Bob and accept invitation
+        let inv_res = http.call(.Post, "/v1/orgs/${oid}/invitations", auth_json(owner_c), r#"{"email":"bob@acme.example","role":"member"}"#)
+        assert inv_res.status == 201
+        let inv = std.json.decode<InvitationCreatedResponse>(body_text(inv_res))?
+        assert http.call(.Post, "/v1/invitations/accept", auth_json(stranger_c), "{\"token\":\"${inv.token}\"}").status == 403
+        assert http.call(.Post, "/v1/invitations/accept", auth_json(bob_c), "{\"token\":\"${inv.token}\"}").status == 200
+
+        // 3. Organization SSO IdP: SSRF rejected, valid tested + activated, secret redacted (T-SEC-001)
+        let bad_idp = http.call(.Post, "/v1/orgs/${oid}/sso/providers", auth_json(owner_c), r#"{"name":"Bad","issuer":"https://169.254.169.254","client_id":"c","client_secret":"s12345","authorization_endpoint":"https://169.254.169.254/a","token_endpoint":"https://169.254.169.254/t","jwks_uri":"https://169.254.169.254/j","jit_enabled":false}"#)
+        assert bad_idp.status == 400
+        let ok_idp = http.call(.Post, "/v1/orgs/${oid}/sso/providers", auth_json(owner_c), r#"{"name":"Okta","issuer":"https://acme.okta.com","client_id":"cid-1","client_secret":"top-secret-9999","authorization_endpoint":"https://acme.okta.com/auth","token_endpoint":"https://acme.okta.com/token","jwks_uri":"https://acme.okta.com/jwks","jit_enabled":false}"#)
+        assert ok_idp.status == 201
+        assert !body_text(ok_idp).contains("top-secret-9999")
+        let idp_view = std.json.decode<ksocial.organizations.OrganizationIdpView>(body_text(ok_idp))?
+        assert http.call(.Post, "/v1/orgs/${oid}/sso/providers/${idp_view.id}/activate", auth_json(owner_c)).status == 409
+        assert http.call(.Post, "/v1/orgs/${oid}/sso/providers/${idp_view.id}/test", auth_json(owner_c)).status == 200
+        assert http.call(.Post, "/v1/orgs/${oid}/sso/providers/${idp_view.id}/activate", auth_json(owner_c)).status == 200
+
+        // T-AZ-002: Member cannot create roles or manage SSO
+        assert http.call(.Post, "/v1/orgs/${oid}/roles", auth_json(bob_c), r#"{"name":"Hack","description":"","permissions":["org:manage_sso"]}"#).status == 403
+
+        // 4. Messaging, Reactions, Receipts, Presence & Realtime SSE
+        let conv_res = http.call(.Post, "/v1/orgs/${oid}/conversations", auth_json(owner_c), r#"{"kind":"group","name":"Private Eng","topic":"Secret","is_private":true,"member_ids":[]}"#)
+        assert conv_res.status == 201
+        let conv = std.json.decode<ksocial.messaging.Conversation>(body_text(conv_res))?
+        let msg_res = http.call(.Post, "/v1/orgs/${oid}/conversations/${conv.id}/messages", auth_json(owner_c), r#"{"client_message_id":"m-1","body":"confidential launch plan","attachment_file_ids":[]}"#)
+        assert msg_res.status == 201
+        let msg = std.json.decode<ksocial.messaging.Message>(body_text(msg_res))?
+        assert msg.seq == 1
+        assert http.call(.Post, "/v1/orgs/${oid}/conversations/${conv.id}/messages/${msg.id}/reactions", auth_json(owner_c), r#"{"emoji":"rocket"}"#).status == 201
+        assert http.call(.Put, "/v1/orgs/${oid}/conversations/${conv.id}/read", auth_json(owner_c), r#"{"seq":1}"#).status == 200
+        assert http.call(.Put, "/v1/orgs/${oid}/presence", auth_json(owner_c), r#"{"status":"online"}"#).status == 200
+        let sse = http.call(.Get, "/v1/orgs/${oid}/realtime/events?afterSeq=0", auth_json(owner_c))
+        assert sse.status == 200 && body_text(sse).contains("message.created")
+
+        // BR-009: Bob (org member, NOT in private conv) cannot see private message in search or AI RAG!
+        let owner_search = http.call(.Get, "/v1/orgs/${oid}/search?q=confidential&scope=messages", auth_json(owner_c))
+        assert owner_search.status == 200 && body_text(owner_search).contains("confidential launch plan")
+        let bob_search = http.call(.Get, "/v1/orgs/${oid}/search?q=confidential&scope=messages", auth_json(bob_c))
+        assert bob_search.status == 200 && !body_text(bob_search).contains("confidential launch plan")
+
+        // 5. Meetings & SFU join token + Calendar
+        let mt_res = http.call(.Post, "/v1/orgs/${oid}/meetings", auth_json(owner_c), r#"{"title":"All Hands","description":"Q4","scheduled_start_at":1000,"scheduled_end_at":4600,"invitee_ids":[],"recording_consent_required":true}"#)
+        assert mt_res.status == 201
+        let mt = std.json.decode<ksocial.meetings.Meeting>(body_text(mt_res))?
+        let join_res = http.call(.Post, "/v1/orgs/${oid}/meetings/${mt.id}/join", auth_json(owner_c))
+        assert join_res.status == 200 && body_text(join_res).contains("\"token\":")
+        assert http.call(.Post, "/v1/orgs/${oid}/meetings/${mt.id}/end", auth_json(owner_c)).status == 200
+
+        // 6. External Mailbox + Files
+        let mb_res = http.call(.Post, "/v1/orgs/${oid}/mail/accounts/connect", auth_json(owner_c), r#"{"provider":"gmail","email":"owner@acme.example","credentials":"secret-oauth-tok","scopes":["mail.read"]}"#)
+        assert mb_res.status == 201 && !body_text(mb_res).contains("secret-oauth-tok")
+        let up_res = http.call(.Post, "/v1/orgs/${oid}/files/upload-url", auth_json(owner_c), r#"{"filename":"deck.pdf","content_type":"application/pdf","size_bytes":2048}"#)
+        assert up_res.status == 201
+        let up = std.json.decode<ksocial.files.PresignedUpload>(body_text(up_res))?
+        assert http.call(.Post, "/v1/orgs/${oid}/files/${up.file.id}/complete", auth_json(owner_c), r#"{"sha256_hex":"abcd","resource_type":"conversation","resource_id":"c1"}"#).status == 200
+        assert http.call(.Get, "/v1/orgs/${oid}/files/${up.file.id}/download-url", auth_json(owner_c)).status == 200
+
+        // 7. AI Assistant + Knowledge + Metering
+        assert http.call(.Post, "/v1/orgs/${oid}/ai/knowledge", auth_json(owner_c), r#"{"visibility":"organization","scope_resource_id":"","title":"FAQ","content":"Reset instructions"}"#).status == 201
+        let ai_res = http.call(.Post, "/v1/orgs/${oid}/ai/chat", auth_json(bob_c), r#"{"model_id":"gpt-4o-mini","prompt":"summarize FAQ","request_id":"req-e2e-1","use_rag":true}"#)
+        assert ai_res.status == 200 && body_text(ai_res).contains("FAQ")
+
+        // 8. Billing & SePay Webhook (BILLING-FR-001..003)
+        assert http.call(.Get, "/v1/billing/plans").status == 200
+        let sub_res = http.call(.Post, "/v1/orgs/${oid}/billing/subscriptions", auth_json(owner_c), r#"{"plan_code":"pro"}"#)
+        assert sub_res.status == 201
+        let sub_info = std.json.decode<SubscribeResponse>(body_text(sub_res))?
+        assert sub_info.payment_code.starts_with("KSOC")
+
+        // Unsigned webhook rejected (401)
+        let wh_body = "{\"id\":9001,\"gateway\":\"VCB\",\"transactionDate\":\"2026-12-27\",\"accountNumber\":\"111\",\"subAccount\":\"\",\"code\":\"${sub_info.payment_code}\",\"content\":\"${sub_info.payment_code}\",\"transferType\":\"in\",\"description\":\"\",\"transferAmount\":499000,\"accumulated\":499000,\"referenceCode\":\"R9001\"}"
+        assert http.call(.Post, "/v1/webhooks/sepay", "Content-Type: application/json\r\n", wh_body).status == 401
+
+        // Authenticated SePay webhook marks invoice paid & returns {"success":true}
+        let wh_ok = http.call(.Post, "/v1/webhooks/sepay", "Content-Type: application/json\r\nAuthorization: Apikey dev-sepay-api-key\r\n", wh_body)
+        assert wh_ok.status == 200 && body_text(wh_ok).contains("\"success\":true")
+
+        let cur_sub = http.call(.Get, "/v1/orgs/${oid}/billing/subscription", auth_json(owner_c))
+        assert cur_sub.status == 200 && body_text(cur_sub).contains("\"status\":\"active\"")
+
+        // 9. Org Audit Logs visible to owner, forbidden to regular member
+        assert http.call(.Get, "/v1/orgs/${oid}/audit-logs", auth_json(owner_c)).status == 200
+        assert http.call(.Get, "/v1/orgs/${oid}/audit-logs", auth_json(bob_c)).status == 403
+
+        // 10. Console admin endpoints reject regular app sessions (AUTH-SESSION-007 / BR-006)
+        assert http.call(.Get, "/console/v1/feature-flags", auth_json(owner_c)).status == 401
+    }
+}

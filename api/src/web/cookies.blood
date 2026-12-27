@@ -1,6 +1,9 @@
 namespace ksocial.web
 
 pub const SESSION_COOKIE: str = "__Host-ksocial_session"
+pub const REFRESH_COOKIE: str = "__Host-ksocial_refresh"
+pub const CONSOLE_SESSION_COOKIE: str = "__Host-ksocial_console"
+pub const OIDC_BIND_COOKIE: str = "__Host-ksocial_oidc_tx"
 
 /// Extract a cookie value from a `Cookie` header.
 pub fn cookie_value(header: str, name: str) -> Option<str> {
@@ -23,6 +26,31 @@ pub fn clear_session_cookie() -> str {
     "${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
 }
 
+/// Console session cookie uses `SameSite=Strict` (docs/05-identity-and-access/session-management.md).
+pub fn console_session_cookie(token: str, max_age_seconds: u64) -> str {
+    "${CONSOLE_SESSION_COOKIE}=${token}; Path=/; Max-Age=${max_age_seconds}; HttpOnly; Secure; SameSite=Strict"
+}
+
+pub fn clear_console_session_cookie() -> str {
+    "${CONSOLE_SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict"
+}
+
+pub fn refresh_cookie(token: str, max_age_seconds: u64) -> str {
+    "${REFRESH_COOKIE}=${token}; Path=/; Max-Age=${max_age_seconds}; HttpOnly; Secure; SameSite=Lax"
+}
+
+pub fn clear_refresh_cookie() -> str {
+    "${REFRESH_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
+}
+
+pub fn oidc_binding_cookie(token: str) -> str {
+    "${OIDC_BIND_COOKIE}=${token}; Path=/; Max-Age=600; HttpOnly; Secure; SameSite=Lax"
+}
+
+pub fn clear_oidc_binding_cookie() -> str {
+    "${OIDC_BIND_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
+}
+
 test "cookie value is extracted" {
     assert cookie_value("a=1; __Host-ksocial_session=tok; b=2", SESSION_COOKIE) == Option.Some("tok")
     assert cookie_value("a=1", SESSION_COOKIE) is .None
@@ -32,4 +60,6 @@ test "session cookie carries the security attributes" {
     let c = session_cookie("t", 60)
     assert c.contains("HttpOnly") && c.contains("Secure") && c.contains("SameSite=Lax") && c.contains("Path=/")
     assert !c.contains("Domain")
+    let cc = console_session_cookie("t", 60)
+    assert cc.contains("SameSite=Strict")
 }

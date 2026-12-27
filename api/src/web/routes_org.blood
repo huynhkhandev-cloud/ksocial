@@ -1,0 +1,395 @@
+namespace ksocial.web
+
+// ---- Profiles & Preferences Routes ----
+
+pub fn route_get_my_profile(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+            return Result.Ok(s.profiles.get_or_default_profile(user.id, user.display_name))
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res { .Ok(p) => ok_json(200, p, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_patch_my_profile(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let body = match (try req.json<UpdateProfileRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid profile payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+            return s.profiles.upsert_profile(user.id, body.display_name, body.bio, body.title, body.avatar_file_id, body.locale, body.timezone, now)
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res { .Ok(p) => ok_json(200, p, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_get_my_preferences(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+            return Result.Ok(s.profiles.get_or_default_preferences(user.id))
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res { .Ok(p) => ok_json(200, p, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_patch_my_preferences(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let body = match (try req.json<UpdatePreferencesRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid preferences payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+            return s.profiles.upsert_preferences(user.id, body.theme, body.email_notifications, body.push_notifications, body.sound_enabled, now)
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res { .Ok(p) => ok_json(200, p, cid), .Err(e) => err_resp(e, cid) }
+}
+
+// ---- Organizations, Members, Invitations, Domains, SSO & RBAC Routes ----
+
+pub fn route_create_org(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let body = match (try req.json<CreateOrgRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "slug and name required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+                let org = s.organizations.create_organization(user.id, body.slug, body.name, now)?
+                let _sub = s.billing.subscribe(org.id, "free", now)
+                s.audit.append(org.id, user.id, "org.created", "organization", org.id, "succeeded", "", cid, ip_h, org.slug, now)
+                return Result.Ok(org)
+            }
+            fail ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required")
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(o) => ok_json(201, o, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_my_orgs(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+            return Result.Ok(OrgsListResponse { organizations: s.organizations.list_user_orgs(user.id) })
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_members(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "", cid, now)?
+            Result.Ok(MembersListResponse { members: s.organizations.list_members(ctx.tenant_id) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_update_member_role(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let target_uid = req.param(1) ?? ""
+    let body = match (try req.json<UpdateMemberRoleRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "role required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_members", cid, now)?
+            s.organizations.update_member_role(ctx.tenant_id, target_uid, body.role)?
+            s.audit.append(ctx.tenant_id, ctx.user_id, "org.member.role_updated", "membership", target_uid, "succeeded", "", cid, ip_h, body.role, now)
+            Result.Ok(OkMessage { status: "updated" })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_remove_member(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let target_uid = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_members", cid, now)?
+            s.organizations.remove_member(ctx.tenant_id, target_uid)?
+            s.audit.append(ctx.tenant_id, ctx.user_id, "org.member.removed", "membership", target_uid, "succeeded", "", cid, ip_h, "", now)
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_create_invitation(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<CreateInvitationRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "email and role required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_invitations", cid, now)?
+            let (inv, raw_tok) = s.organizations.create_invitation(ctx.tenant_id, ctx.user_id, body.email, body.role, now)?
+            s.audit.append(ctx.tenant_id, ctx.user_id, "org.invitation.created", "invitation", inv.id, "succeeded", "", cid, ip_h, body.role, now)
+            Result.Ok(InvitationCreatedResponse { invitation: inv, token: raw_tok })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(201, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_accept_invitation(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let body = match (try req.json<AcceptInvitationRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "token required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+                let m = s.organizations.accept_invitation(body.token, user.id, user.primary_email, user.email_verified_at > 0, now)?
+                s.audit.append(m.tenant_id, user.id, "org.invitation.accepted", "membership", m.id, "succeeded", "", cid, ip_h, m.role, now)
+                return Result.Ok(m)
+            }
+            fail ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required")
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(m) => ok_json(200, m, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_add_domain(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<AddDomainRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "domain required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_domains", cid, now)?
+            Result.Ok(s.organizations.add_domain(ctx.tenant_id, body.domain, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(d) => ok_json(201, d, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_verify_domain(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let dom_id = req.param(1) ?? ""
+    let body = match (try req.json<VerifyDomainRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "txt_token required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_domains", cid, now)?
+            let d = s.organizations.verify_domain(ctx.tenant_id, dom_id, body.txt_token, now)?
+            s.audit.append(ctx.tenant_id, ctx.user_id, "org.domain.verified", "domain", d.id, "succeeded", "", cid, ip_h, d.domain, now)
+            Result.Ok(d)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(d) => ok_json(200, d, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_domains(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_domains", cid, now)?
+            Result.Ok(DomainsListResponse { domains: s.organizations.list_domains(ctx.tenant_id) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_create_org_idp(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<CreateOrgIdpRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid IdP payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_sso", cid, now)?
+            let org = s.organizations.find_by_id(ctx.tenant_id) ?? ksocial.organizations.Organization { id: "", slug: "", name: "", kind: "", status: "", owner_user_id: "", created_at: 0 }
+            let view = s.organizations.create_idp(cfg, ctx.tenant_id, org.slug, body.name, body.issuer, body.client_id, body.client_secret, body.authorization_endpoint, body.token_endpoint, body.jwks_uri, body.jit_enabled, now)?
+            s.audit.append(ctx.tenant_id, ctx.user_id, "org.sso.provider.created", "org_idp", view.id, "succeeded", "", cid, ip_h, body.issuer, now)
+            Result.Ok(view)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(201, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_org_idps(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_sso", cid, now)?
+            Result.Ok(IdpsListResponse { providers: s.organizations.list_idps(ctx.tenant_id) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_test_org_idp(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let idp_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_sso", cid, now)?
+            let view = s.organizations.mark_idp_tested(ctx.tenant_id, idp_id, now)?
+            s.audit.append(ctx.tenant_id, ctx.user_id, "org.sso.provider.test_run", "org_idp", idp_id, "succeeded", "", cid, ip_h, "", now)
+            Result.Ok(view)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_activate_org_idp(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let idp_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_sso", cid, now)?
+            let view = s.organizations.activate_idp(ctx.tenant_id, idp_id)?
+            s.audit.append(ctx.tenant_id, ctx.user_id, "org.sso.provider.activated", "org_idp", idp_id, "succeeded", "", cid, ip_h, "", now)
+            Result.Ok(view)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_rotate_idp_secret(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let idp_id = req.param(1) ?? ""
+    let body = match (try req.json<RotateIdpSecretRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "client_secret required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_sso", cid, now)?
+            let view = s.organizations.rotate_idp_secret(cfg, ctx.tenant_id, idp_id, body.client_secret)?
+            s.audit.append(ctx.tenant_id, ctx.user_id, "org.sso.provider.secret_rotated", "org_idp", idp_id, "succeeded", "", cid, ip_h, "", now)
+            Result.Ok(view)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_update_login_policy(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<UpdateLoginPolicyRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "enforce_sso and sso_fallback required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_policy", cid, now)?
+            let p = s.organizations.update_login_policy(ctx.tenant_id, body.enforce_sso, body.sso_fallback)?
+            s.audit.append(ctx.tenant_id, ctx.user_id, "org.sso.policy.changed", "login_policy", ctx.tenant_id, "succeeded", "", cid, ip_h, body.sso_fallback, now)
+            Result.Ok(p)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(p) => ok_json(200, p, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_create_role(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<CreateRoleRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "name and permissions required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_roles", cid, now)?
+            Result.Ok(s.authorization.create_role(ctx.tenant_id, ctx.role, ctx.user_id, body.name, body.description, body.permissions, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(r) => ok_json(201, r, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_roles(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "", cid, now)?
+            Result.Ok(RolesListResponse { roles: s.authorization.list_roles(ctx.tenant_id) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_assign_role(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let target_uid = req.param(1) ?? ""
+    let body = match (try req.json<AssignRoleRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "role_id required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "org:manage_roles", cid, now)?
+            Result.Ok(s.authorization.assign_role(ctx.tenant_id, ctx.role, ctx.user_id, target_uid, body.role_id, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(a) => ok_json(201, a, cid), .Err(e) => err_resp(e, cid) }
+}

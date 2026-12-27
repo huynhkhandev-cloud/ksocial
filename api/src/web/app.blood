@@ -3,158 +3,284 @@ namespace ksocial.web
 pub const VERSION: str = "0.1.0"
 const SESSION_SECONDS: u64 = 2592000
 
-fn token_hash(token: str) -> str {
-    ksocial.kernel.hex(std.crypto.sha256(std.bytes.of_str(token)))
-}
-
-fn json_error(status: u16, code: str, message: str) -> http.Response {
-    error_response(status, code, message)
-}
-
-/// Neutral answer used for every registration outcome so emails cannot be enumerated.
-fn accepted() -> http.Response {
-    http.Response.json(202, Health { status: "check_your_email", version: VERSION })
-}
-
-fn handle_providers() -> http.Response needs { std.sys.Env } {
-    let list: Vec<ProviderInfo> = []
-    for p in enabled_providers() {
-        list.push(ProviderInfo { key: p.key.clone(), display_name: p.display_name.clone(), kind: "oidc" })
+fn is_state_changing(m: http.Method) -> bool {
+    match m {
+        .Post => true
+        .Put => true
+        .Patch => true
+        .Delete => true
+        _ => false
     }
-    http.Response.json(200, ProvidersResponse { providers: list })
 }
 
-/// Same response shape for every email (AUTH-SSO-007). Organization SSO hints are added
-/// only for verified organization domains once that module exists.
-fn handle_discover(mut req: http.Request) -> http.Response needs { std.sys.Env } {
-    let parsed = try req.json<DiscoverRequest>()
-    if parsed is .Err(_) { return json_error(422, "invalid_request", "email is required") }
-    let methods: Vec<str> = ["password"]
-    for p in enabled_providers() { methods.push(p.key.clone()) }
-    http.Response.json(200, DiscoverResponse { methods })
-}
-
-fn handle_register(mut req: http.Request, store: std.sync.Shared<std.sync.Mutex<Store>>) -> http.Response needs { std.sys.Env, std.sys.Random } {
-    if !registration_open() { return json_error(403, "registration_closed", "registration is closed") }
-    let parsed = try req.json<RegisterRequest>()
-    let body = match parsed {
-        .Ok(b) => b
-        .Err(_) => return json_error(422, "invalid_request", "email, password and display_name are required")
-    }
-    let email = ksocial.identity.normalize_email(body.email)
-    if !ksocial.identity.email_is_plausible(email) { return json_error(400, "invalid_email", "email is not valid") }
-    let issues = ksocial.identity.check_password(body.password, email)
-    if issues.len() > 0 { return json_error(400, "weak_password", "password does not meet the policy") }
-    let hashed: Option<str> = try ksocial.identity.hash_password(body.password, ksocial.identity.default_cost())
-    if hashed is .None { return json_error(500, "internal_error", "could not process the request") }
-    let id = ksocial.identity.random_token(16) ?? "unavailable"
-    let record = UserRecord { id, email: email.clone(), display_name: body.display_name.clone(), password_hash: hashed ?? "" }
-    let _created = std.sync.Shared.with_mutex(store, { mut s => s.add_user(record) })
-    accepted()
-}
-
-fn handle_login(mut req: http.Request, store: std.sync.Shared<std.sync.Mutex<Store>>) -> http.Response needs { std.sys.Env, std.sys.Random } {
-    let parsed = try req.json<LoginRequest>()
-    let body = match parsed {
-        .Ok(b) => b
-        .Err(_) => return json_error(422, "invalid_request", "email and password are required")
-    }
-    let email = ksocial.identity.normalize_email(body.email)
-    let found = std.sync.Shared.with_mutex(store, { s => s.find_user_by_email(email) })
-    // Unknown emails still run a full verification against a dummy hash to equalize timing (AUTH-FR-009).
-    let dummy = "argon2id$$m=19456,t=2,p=1$$00000000000000000000000000000000$$0000000000000000000000000000000000000000000000000000000000000000"
-    let stored = if found is .Some(u) { u.password_hash.clone() } else { dummy }
-    let ok = ksocial.identity.verify_password(body.password, stored)
-    if !ok || found is .None { return json_error(401, "invalid_credentials", "invalid email or password") }
-    let user = found ?? UserRecord { id: "", email: "", display_name: "", password_hash: "" }
-    let token = ksocial.identity.random_token(32) ?? ""
-    if token == "" { return json_error(500, "internal_error", "could not process the request") }
-    let th = token_hash(token)
-    let uid = user.id.clone()
-    std.sync.Shared.with_mutex(store, { mut s => s.add_session(SessionRecord { token_hash: th.clone(), user_id: uid.clone() }) })
-    http.Response.json(200, Health { status: "signed_in", version: VERSION }).with_added_header("Set-Cookie", session_cookie(token, SESSION_SECONDS))
-}
-
-fn session_token(req: http.Request) -> Option<str> {
-    let header = req.header("Cookie") ?? ""
-    cookie_value(header, SESSION_COOKIE)
-}
-
-fn handle_me(req: http.Request, store: std.sync.Shared<std.sync.Mutex<Store>>) -> http.Response {
-    if session_token(req) is .Some(token) {
-        let th = token_hash(token)
-        let uid = std.sync.Shared.with_mutex(store, { s => s.session_user(th) })
-        if uid is .Some(id) {
-            let user = std.sync.Shared.with_mutex(store, { s => s.find_user_by_id(id) })
-            if user is .Some(u) {
-                return http.Response.json(200, MeResponse { id: u.id.clone(), email: u.email.clone(), display_name: u.display_name.clone() })
-            }
-        }
-    }
-    json_error(401, "unauthenticated", "sign in required")
-}
-
-fn handle_logout(req: http.Request, store: std.sync.Shared<std.sync.Mutex<Store>>) -> http.Response {
-    if session_token(req) is .Some(token) {
-        let th = token_hash(token)
-        std.sync.Shared.with_mutex(store, { mut s => s.revoke_session(th.clone()) })
-    }
-    http.Response.empty(204).with_added_header("Set-Cookie", clear_session_cookie())
-}
-
-/// Begin an OIDC authorization-code + PKCE (S256) flow. The one-time transaction (state, nonce,
-/// verifier) is stored server-side; the callback exchange is not implemented yet (see docs/17-roadmap).
-fn handle_start(mut req: http.Request, store: std.sync.Shared<std.sync.Mutex<Store>>) -> http.Response needs { std.sys.Env, std.sys.Random } {
-    let key = req.param(0) ?? ""
-    let parsed = try req.json<StartRequest>()
-    let return_to = if parsed is .Ok(b) { b.return_to.clone() } else { "/" }
-    if !ksocial.identity.return_to_is_safe(return_to) { return json_error(400, "invalid_return_to", "return_to must be a same-site path") }
-    for p in enabled_providers() {
-        if p.key == key {
-            let state = ksocial.identity.random_token(32) ?? ""
-            let nonce = ksocial.identity.random_token(32) ?? ""
-            let verifier = ksocial.identity.random_token(48) ?? ""
-            if state == "" || nonce == "" || verifier == "" { return json_error(500, "internal_error", "could not process the request") }
-            let redirect_uri = "${public_base_url()}/v1/auth/providers/${key}/callback"
-            let url = ksocial.identity.authorization_url(p.authorization_endpoint, p.client_id, redirect_uri, state, nonce, ksocial.identity.pkce_challenge(verifier))
-            let sh = token_hash(state)
-            std.sync.Shared.with_mutex(store, { mut s => s.add_transaction(TransactionRecord { state_hash: sh.clone(), nonce: nonce.clone(), verifier: verifier.clone(), provider: key.clone(), return_to: return_to.clone() }) })
-            return http.Response.json(200, StartResponse { authorization_url: url })
-        }
-    }
-    json_error(404, "provider_disabled", "provider is not available")
-}
-
-layer App.Ksocial: http.App needs { std.sys.Env, std.sys.Random } {
-    let store: std.sync.Shared<std.sync.Mutex<Store>> = std.sync.Shared.new_mutex<Store>(Store.empty())
+/// Complete KSocial modular-monolith HTTP application (docs/06-backend/backend-architecture.md).
+layer App.Ksocial: http.App needs { std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+    let state: std.sync.Shared<std.sync.Mutex<BackendState>> = std.sync.Shared.new_mutex<BackendState>(BackendState.empty())
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        // Health & readiness
         b.add(.Get, "/healthz", 0)?
         b.add(.Get, "/readyz", 1)?
+
+        // Identity & Authentication (docs/05-identity-and-access/authentication-api.md #1..21)
         b.add(.Get, "/v1/auth/providers", 2)?
         b.add(.Post, "/v1/auth/discover", 3)?
         b.add(.Post, "/v1/auth/register", 4)?
-        b.add(.Post, "/v1/auth/login", 5)?
-        b.add(.Post, "/v1/auth/logout", 6)?
-        b.add(.Get, "/v1/me", 7)?
-        b.add(.Post, "/v1/auth/providers/{provider}/start", 8)?
-        b.add(.Get, "/v1/auth/providers/{provider}/callback", 9)?
+        b.add(.Post, "/v1/auth/email/verify", 5)?
+        b.add(.Post, "/v1/auth/login", 6)?
+        b.add(.Post, "/v1/auth/logout", 7)?
+        b.add(.Post, "/v1/auth/refresh", 8)?
+        b.add(.Post, "/v1/auth/password/forgot", 9)?
+        b.add(.Post, "/v1/auth/password/reset", 10)?
+        b.add(.Post, "/v1/auth/providers/{provider}/start", 11)?
+        b.add(.Get, "/v1/auth/providers/{provider}/callback", 12)?
+        b.add(.Post, "/v1/auth/orgs/{orgSlug}/sso/start", 13)?
+        b.add(.Get, "/v1/auth/orgs/{orgSlug}/sso/callback", 14)?
+
+        // Self / Account Security / Profiles
+        b.add(.Get, "/v1/me", 15)?
+        b.add(.Get, "/v1/me/identities", 16)?
+        b.add(.Post, "/v1/me/identities/{id}/link/start", 17)?
+        b.add(.Get, "/v1/me/identities/{id}/link/callback", 18)?
+        b.add(.Delete, "/v1/me/identities/{id}", 19)?
+        b.add(.Get, "/v1/me/sessions", 20)?
+        b.add(.Delete, "/v1/me/sessions/{sessionId}", 21)?
+        b.add(.Post, "/v1/me/sessions/revoke-others", 22)?
+        b.add(.Post, "/v1/me/password", 23)?
+        b.add(.Get, "/v1/me/security-activity", 24)?
+        b.add(.Get, "/v1/me/profile", 25)?
+        b.add(.Patch, "/v1/me/profile", 26)?
+        b.add(.Get, "/v1/me/preferences", 27)?
+        b.add(.Patch, "/v1/me/preferences", 28)?
+
+        // Organizations, Memberships, Invitations, Domains, SSO, RBAC
+        b.add(.Post, "/v1/orgs", 30)?
+        b.add(.Get, "/v1/orgs", 31)?
+        b.add(.Get, "/v1/orgs/{orgId}/members", 32)?
+        b.add(.Patch, "/v1/orgs/{orgId}/members/{userId}", 33)?
+        b.add(.Delete, "/v1/orgs/{orgId}/members/{userId}", 34)?
+        b.add(.Post, "/v1/orgs/{orgId}/invitations", 35)?
+        b.add(.Post, "/v1/invitations/accept", 36)?
+        b.add(.Post, "/v1/orgs/{orgId}/domains", 37)?
+        b.add(.Get, "/v1/orgs/{orgId}/domains", 38)?
+        b.add(.Post, "/v1/orgs/{orgId}/domains/{domainId}/verify", 39)?
+        b.add(.Post, "/v1/orgs/{orgId}/sso/providers", 40)?
+        b.add(.Get, "/v1/orgs/{orgId}/sso/providers", 41)?
+        b.add(.Post, "/v1/orgs/{orgId}/sso/providers/{idpId}/test", 42)?
+        b.add(.Post, "/v1/orgs/{orgId}/sso/providers/{idpId}/activate", 43)?
+        b.add(.Post, "/v1/orgs/{orgId}/sso/providers/{idpId}/rotate-secret", 44)?
+        b.add(.Put, "/v1/orgs/{orgId}/sso/policy", 45)?
+        b.add(.Post, "/v1/orgs/{orgId}/roles", 46)?
+        b.add(.Get, "/v1/orgs/{orgId}/roles", 47)?
+        b.add(.Post, "/v1/orgs/{orgId}/members/{userId}/roles", 48)?
+
+        // Messaging & Presence / Realtime
+        b.add(.Post, "/v1/orgs/{orgId}/conversations", 50)?
+        b.add(.Get, "/v1/orgs/{orgId}/conversations", 51)?
+        b.add(.Post, "/v1/orgs/{orgId}/conversations/{convId}/members", 52)?
+        b.add(.Delete, "/v1/orgs/{orgId}/conversations/{convId}/members/{userId}", 53)?
+        b.add(.Post, "/v1/orgs/{orgId}/conversations/{convId}/messages", 54)?
+        b.add(.Get, "/v1/orgs/{orgId}/conversations/{convId}/messages", 55)?
+        b.add(.Patch, "/v1/orgs/{orgId}/conversations/{convId}/messages/{msgId}", 56)?
+        b.add(.Delete, "/v1/orgs/{orgId}/conversations/{convId}/messages/{msgId}", 57)?
+        b.add(.Post, "/v1/orgs/{orgId}/conversations/{convId}/messages/{msgId}/reactions", 58)?
+        b.add(.Delete, "/v1/orgs/{orgId}/conversations/{convId}/messages/{msgId}/reactions/{emoji}", 59)?
+        b.add(.Put, "/v1/orgs/{orgId}/conversations/{convId}/read", 60)?
+        b.add(.Put, "/v1/orgs/{orgId}/presence", 61)?
+        b.add(.Get, "/v1/orgs/{orgId}/presence", 62)?
+        b.add(.Post, "/v1/orgs/{orgId}/conversations/{convId}/typing", 63)?
+        b.add(.Get, "/v1/orgs/{orgId}/realtime/events", 64)?
+
+        // Meetings & Calendar
+        b.add(.Post, "/v1/orgs/{orgId}/meetings", 70)?
+        b.add(.Get, "/v1/orgs/{orgId}/meetings", 71)?
+        b.add(.Post, "/v1/orgs/{orgId}/meetings/{meetingId}/join", 72)?
+        b.add(.Post, "/v1/orgs/{orgId}/meetings/{meetingId}/leave", 73)?
+        b.add(.Post, "/v1/orgs/{orgId}/meetings/{meetingId}/end", 74)?
+        b.add(.Post, "/v1/orgs/{orgId}/meetings/{meetingId}/cancel", 75)?
+        b.add(.Put, "/v1/orgs/{orgId}/meetings/{meetingId}/rsvp", 76)?
+        b.add(.Post, "/v1/orgs/{orgId}/calendar/events", 77)?
+        b.add(.Get, "/v1/orgs/{orgId}/calendar/events", 78)?
+
+        // Mail Integration
+        b.add(.Post, "/v1/orgs/{orgId}/mail/accounts/connect", 80)?
+        b.add(.Get, "/v1/orgs/{orgId}/mail/accounts", 81)?
+        b.add(.Delete, "/v1/orgs/{orgId}/mail/accounts/{accountId}", 82)?
+        b.add(.Post, "/v1/orgs/{orgId}/mail/accounts/{accountId}/sync", 83)?
+        b.add(.Get, "/v1/orgs/{orgId}/mail/messages", 84)?
+        b.add(.Post, "/v1/orgs/{orgId}/mail/drafts", 85)?
+        b.add(.Post, "/v1/orgs/{orgId}/mail/drafts/{draftId}/send", 86)?
+
+        // Files
+        b.add(.Post, "/v1/orgs/{orgId}/files/upload-url", 90)?
+        b.add(.Post, "/v1/orgs/{orgId}/files/{fileId}/complete", 91)?
+        b.add(.Get, "/v1/orgs/{orgId}/files", 92)?
+        b.add(.Get, "/v1/orgs/{orgId}/files/{fileId}/download-url", 93)?
+        b.add(.Delete, "/v1/orgs/{orgId}/files/{fileId}", 94)?
+
+        // Notifications, Search, AI
+        b.add(.Get, "/v1/notifications", 100)?
+        b.add(.Post, "/v1/notifications/{notifId}/read", 101)?
+        b.add(.Post, "/v1/notifications/read-all", 102)?
+        b.add(.Get, "/v1/orgs/{orgId}/search", 103)?
+        b.add(.Get, "/v1/orgs/{orgId}/ai/models", 104)?
+        b.add(.Post, "/v1/orgs/{orgId}/ai/chat", 105)?
+        b.add(.Post, "/v1/orgs/{orgId}/ai/knowledge", 106)?
+        b.add(.Get, "/v1/orgs/{orgId}/ai/knowledge", 107)?
+        b.add(.Get, "/v1/orgs/{orgId}/ai/usage", 108)?
+        b.add(.Get, "/v1/orgs/{orgId}/ai/quota", 109)?
+
+        // Billing & SePay Webhook & Org Audit
+        b.add(.Get, "/v1/billing/plans", 110)?
+        b.add(.Get, "/v1/orgs/{orgId}/billing/subscription", 111)?
+        b.add(.Post, "/v1/orgs/{orgId}/billing/subscriptions", 112)?
+        b.add(.Post, "/v1/orgs/{orgId}/billing/subscriptions/cancel", 113)?
+        b.add(.Get, "/v1/orgs/{orgId}/billing/invoices", 114)?
+        b.add(.Get, "/v1/orgs/{orgId}/billing/usage", 115)?
+        b.add(.Post, "/v1/webhooks/sepay", 116)?
+        b.add(.Get, "/v1/orgs/{orgId}/audit-logs", 117)?
+
+        // Platform Admin Console (/console/v1/*)
+        b.add(.Post, "/console/v1/auth/login", 120)?
+        b.add(.Patch, "/console/v1/identity/providers/{provider}", 121)?
+        b.add(.Get, "/console/v1/identity/security-events", 122)?
+        b.add(.Post, "/console/v1/billing/plans", 123)?
+        b.add(.Get, "/console/v1/billing/reconciliation", 124)?
+        b.add(.Post, "/console/v1/billing/refunds", 125)?
+        b.add(.Post, "/console/v1/ai/providers", 126)?
+        b.add(.Get, "/console/v1/feature-flags", 127)?
+        b.add(.Put, "/console/v1/feature-flags/{key}", 128)?
+        b.add(.Post, "/console/v1/support-grants", 129)?
+        b.add(.Get, "/console/v1/audit-logs", 130)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let cid = ksocial.platform.correlation_id(req)
+        if http.unmatched_response(req) is .Some(answer) {
+            return answer.with_added_header("X-Correlation-Id", cid)
+        }
+        // CSRF Origin check on state-changing browser requests (excluding external webhook)
+        if is_state_changing(req.method()) && req.route_id != 116 {
+            let cfg = ksocial.platform.load_config()
+            if !ksocial.platform.origin_is_allowed(req, cfg.allowed_origins) {
+                return err_resp(ksocial.kernel.AppError.forbidden("csrf_origin_denied", "request origin is not allowed"), cid)
+            }
+        }
         match req.route_id {
-            0 => http.Response.json(200, Health { status: "ok", version: VERSION })
-            1 => http.Response.json(200, Health { status: "ready", version: VERSION })
-            2 => handle_providers()
-            3 => handle_discover(mut req)
-            4 => handle_register(mut req, store)
-            5 => handle_login(mut req, store)
-            6 => handle_logout(req, store)
-            7 => handle_me(req, store)
-            8 => handle_start(mut req, store)
-            9 => json_error(501, "not_implemented", "OIDC callback is not implemented yet")
-            _ => json_error(404, "not_found", "unknown route")
+            0 => ok_json(200, Health { status: "ok", version: VERSION }, cid)
+            1 => ok_json(200, Health { status: "ready", version: VERSION }, cid)
+            2 => route_providers(state, cid)
+            3 => route_discover(mut req, state, cid)
+            4 => route_register(mut req, state, cid)
+            5 => route_verify_email(mut req, state, cid)
+            6 => route_login(mut req, state, "app", cid)
+            7 => route_logout(req, state, cid)
+            8 => route_refresh(req, state, cid)
+            9 => route_forgot_password(mut req, state, cid)
+            10 => route_reset_password(mut req, state, cid)
+            11 => route_oidc_start(mut req, state, cid)
+            12 => route_oidc_callback(req, state, cid)
+            13 => route_org_sso_start(mut req, state, cid)
+            14 => route_org_sso_callback(req, state, cid)
+            15 => route_me(req, state, cid)
+            16 => route_me_identities(req, state, cid)
+            17 => route_link_start(req, state, cid)
+            18 => route_link_callback(req, state, cid)
+            19 => route_unlink_identity(req, state, cid)
+            20 => route_me_sessions(req, state, cid)
+            21 => route_revoke_session(req, state, cid)
+            22 => route_revoke_other_sessions(req, state, cid)
+            23 => route_change_password(mut req, state, cid)
+            24 => route_security_activity(req, state, cid)
+            25 => route_get_my_profile(req, state, cid)
+            26 => route_patch_my_profile(mut req, state, cid)
+            27 => route_get_my_preferences(req, state, cid)
+            28 => route_patch_my_preferences(mut req, state, cid)
+            30 => route_create_org(mut req, state, cid)
+            31 => route_list_my_orgs(req, state, cid)
+            32 => route_list_members(req, state, cid)
+            33 => route_update_member_role(mut req, state, cid)
+            34 => route_remove_member(req, state, cid)
+            35 => route_create_invitation(mut req, state, cid)
+            36 => route_accept_invitation(mut req, state, cid)
+            37 => route_add_domain(mut req, state, cid)
+            38 => route_list_domains(req, state, cid)
+            39 => route_verify_domain(mut req, state, cid)
+            40 => route_create_org_idp(mut req, state, cid)
+            41 => route_list_org_idps(req, state, cid)
+            42 => route_test_org_idp(req, state, cid)
+            43 => route_activate_org_idp(req, state, cid)
+            44 => route_rotate_idp_secret(mut req, state, cid)
+            45 => route_update_login_policy(mut req, state, cid)
+            46 => route_create_role(mut req, state, cid)
+            47 => route_list_roles(req, state, cid)
+            48 => route_assign_role(mut req, state, cid)
+            50 => route_create_conversation(mut req, state, cid)
+            51 => route_list_conversations(req, state, cid)
+            52 => route_add_conv_member(mut req, state, cid)
+            53 => route_remove_conv_member(req, state, cid)
+            54 => route_send_message(mut req, state, cid)
+            55 => route_list_messages(req, state, cid)
+            56 => route_edit_message(mut req, state, cid)
+            57 => route_delete_message(req, state, cid)
+            58 => route_add_reaction(mut req, state, cid)
+            59 => route_remove_reaction(req, state, cid)
+            60 => route_mark_read(mut req, state, cid)
+            61 => route_set_presence(mut req, state, cid)
+            62 => route_list_presence(req, state, cid)
+            63 => route_typing(req, state, cid)
+            64 => route_realtime_sse(req, state, cid)
+            70 => route_schedule_meeting(mut req, state, cid)
+            71 => route_list_meetings(req, state, cid)
+            72 => route_join_meeting(req, state, cid)
+            73 => route_leave_meeting(req, state, cid)
+            74 => route_end_meeting(req, state, cid)
+            75 => route_cancel_meeting(req, state, cid)
+            76 => route_meeting_rsvp(mut req, state, cid)
+            77 => route_create_calendar_event(mut req, state, cid)
+            78 => route_list_calendar_events(req, state, cid)
+            80 => route_connect_mailbox(mut req, state, cid)
+            81 => route_list_mailboxes(req, state, cid)
+            82 => route_disconnect_mailbox(req, state, cid)
+            83 => route_sync_mailbox(mut req, state, cid)
+            84 => route_list_mail_messages(req, state, cid)
+            85 => route_create_mail_draft(mut req, state, cid)
+            86 => route_send_mail_draft(req, state, cid)
+            90 => route_request_upload(mut req, state, cid)
+            91 => route_complete_upload(mut req, state, cid)
+            92 => route_list_files(req, state, cid)
+            93 => route_download_file(req, state, cid)
+            94 => route_delete_file(req, state, cid)
+            100 => route_list_notifications(req, state, cid)
+            101 => route_mark_notif_read(req, state, cid)
+            102 => route_mark_all_notifs_read(req, state, cid)
+            103 => route_search(req, state, cid)
+            104 => route_ai_models(req, state, cid)
+            105 => route_ai_chat(mut req, state, cid)
+            106 => route_add_knowledge(mut req, state, cid)
+            107 => route_list_knowledge(req, state, cid)
+            108 => route_ai_usage(req, state, cid)
+            109 => route_ai_quota(req, state, cid)
+            110 => route_list_plans(state, cid)
+            111 => route_get_subscription(req, state, cid)
+            112 => route_subscribe(mut req, state, cid)
+            113 => route_cancel_subscription(req, state, cid)
+            114 => route_list_invoices(req, state, cid)
+            115 => route_billing_usage(req, state, cid)
+            116 => route_sepay_webhook(mut req, state, cid)
+            117 => route_org_audit_logs(req, state, cid)
+            120 => route_login(mut req, state, "console", cid)
+            121 => route_console_toggle_provider(mut req, state, cid)
+            122 => route_console_security_events(req, state, cid)
+            123 => route_console_create_plan(mut req, state, cid)
+            124 => route_console_reconciliation(req, state, cid)
+            125 => route_console_refund(mut req, state, cid)
+            126 => route_console_upsert_ai_provider(mut req, state, cid)
+            127 => route_console_list_flags(req, state, cid)
+            128 => route_console_upsert_flag(mut req, state, cid)
+            129 => route_console_create_support_grant(mut req, state, cid)
+            130 => route_console_audit_logs(req, state, cid)
+            _ => err_resp(ksocial.kernel.AppError.not_found("not_found", "unknown route"), cid)
         }
     }
 }

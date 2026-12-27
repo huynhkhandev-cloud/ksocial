@@ -1,5 +1,7 @@
 namespace ksocial.web
 
+// ---- Existing Auth & Health DTOs (contract shared with packages/client) ----
+
 @derive(std.Json)
 pub struct ProviderInfo { key: str, display_name: str, kind: str }
 
@@ -10,13 +12,25 @@ pub struct ProvidersResponse { providers: Vec<ProviderInfo> }
 pub struct DiscoverRequest { email: str }
 
 @derive(std.Json)
-pub struct DiscoverResponse { methods: Vec<str> }
+pub struct DiscoverResponse { methods: Vec<str>, sso_org_slug: str }
 
 @derive(std.Json)
 pub struct RegisterRequest { email: str, password: str, display_name: str }
 
 @derive(std.Json)
+pub struct VerifyEmailRequest { token: str }
+
+@derive(std.Json)
 pub struct LoginRequest { email: str, password: str }
+
+@derive(std.Json)
+pub struct ForgotPasswordRequest { email: str }
+
+@derive(std.Json)
+pub struct ResetPasswordRequest { token: str, new_password: str }
+
+@derive(std.Json)
+pub struct ChangePasswordRequest { current_password: str, new_password: str }
 
 @derive(std.Json)
 pub struct StartRequest { return_to: str }
@@ -39,3 +53,243 @@ pub fn error_response(status: u16, code: str, message: str) -> http.Response {
 
 @derive(std.Json)
 pub struct MeResponse { id: str, email: str, display_name: str }
+
+@derive(std.Json)
+pub struct SessionSummary {
+    id: str
+    audience: str
+    auth_method: str
+    auth_time: u64
+    last_seen_at: u64
+    user_agent: str
+    is_current: bool
+}
+
+@derive(std.Json)
+pub struct SessionsResponse { sessions: Vec<SessionSummary> }
+
+@derive(std.Json)
+pub struct IdentitiesResponse { has_password: bool, identities: Vec<ksocial.identity.ExternalIdentityRecord> }
+
+@derive(std.Json)
+pub struct SecurityActivityResponse { events: Vec<ksocial.identity.AuthAuditEvent> }
+
+@derive(std.Json)
+pub struct RefreshResponse { status: str, access_token: str }
+
+// ---- Organizations, Authorization & Profiles DTOs ----
+
+@derive(std.Json)
+pub struct CreateOrgRequest { slug: str, name: str }
+
+@derive(std.Json)
+pub struct OrgsListResponse { organizations: Vec<ksocial.organizations.Organization> }
+
+@derive(std.Json)
+pub struct MembersListResponse { members: Vec<ksocial.organizations.Membership> }
+
+@derive(std.Json)
+pub struct UpdateMemberRoleRequest { role: str }
+
+@derive(std.Json)
+pub struct CreateInvitationRequest { email: str, role: str }
+
+@derive(std.Json)
+pub struct InvitationCreatedResponse { invitation: ksocial.organizations.Invitation, token: str }
+
+@derive(std.Json)
+pub struct AcceptInvitationRequest { token: str }
+
+@derive(std.Json)
+pub struct AddDomainRequest { domain: str }
+
+@derive(std.Json)
+pub struct VerifyDomainRequest { txt_token: str }
+
+@derive(std.Json)
+pub struct DomainsListResponse { domains: Vec<ksocial.organizations.OrganizationDomain> }
+
+@derive(std.Json)
+pub struct CreateOrgIdpRequest {
+    name: str
+    issuer: str
+    client_id: str
+    client_secret: str
+    authorization_endpoint: str
+    token_endpoint: str
+    jwks_uri: str
+    jit_enabled: bool
+}
+
+@derive(std.Json)
+pub struct RotateIdpSecretRequest { client_secret: str }
+
+@derive(std.Json)
+pub struct UpdateLoginPolicyRequest { enforce_sso: bool, sso_fallback: str }
+
+@derive(std.Json)
+pub struct IdpsListResponse { providers: Vec<ksocial.organizations.OrganizationIdpView> }
+
+@derive(std.Json)
+pub struct CreateRoleRequest { name: str, description: str, permissions: Vec<str> }
+
+@derive(std.Json)
+pub struct AssignRoleRequest { role_id: str }
+
+@derive(std.Json)
+pub struct RolesListResponse { roles: Vec<ksocial.authorization.Role> }
+
+@derive(std.Json)
+pub struct UpdateProfileRequest { display_name: str, bio: str, title: str, avatar_file_id: str, locale: str, timezone: str }
+
+@derive(std.Json)
+pub struct UpdatePreferencesRequest { theme: str, email_notifications: bool, push_notifications: bool, sound_enabled: bool }
+
+// ---- Messaging, Presence, Meetings, Mail, Files DTOs ----
+
+@derive(std.Json)
+pub struct CreateConversationRequest { kind: str, name: str, topic: str, is_private: bool, member_ids: Vec<str> }
+
+@derive(std.Json)
+pub struct ConversationsResponse { conversations: Vec<ksocial.messaging.Conversation> }
+
+@derive(std.Json)
+pub struct AddConvMemberRequest { user_id: str }
+
+@derive(std.Json)
+pub struct SendMessageRequest { client_message_id: str, body: str, attachment_file_ids: Vec<str> }
+
+@derive(std.Json)
+pub struct EditMessageRequest { body: str }
+
+@derive(std.Json)
+pub struct MessagesResponse { messages: Vec<ksocial.messaging.Message> }
+
+@derive(std.Json)
+pub struct AddReactionRequest { emoji: str }
+
+@derive(std.Json)
+pub struct MarkReadRequest { seq: u64 }
+
+@derive(std.Json)
+pub struct SetPresenceRequest { status: str }
+
+@derive(std.Json)
+pub struct PresenceListResponse { presence: Vec<ksocial.presence.PresenceEntry> }
+
+@derive(std.Json)
+pub struct ScheduleMeetingRequest {
+    title: str
+    description: str
+    scheduled_start_at: u64
+    scheduled_end_at: u64
+    invitee_ids: Vec<str>
+    recording_consent_required: bool
+}
+
+@derive(std.Json)
+pub struct MeetingsResponse { meetings: Vec<ksocial.meetings.Meeting> }
+
+@derive(std.Json)
+pub struct CreateCalendarEventRequest { title: str, description: str, location: str, start_at: u64, end_at: u64 }
+
+@derive(std.Json)
+pub struct CalendarEventsResponse { events: Vec<ksocial.meetings.CalendarEvent> }
+
+@derive(std.Json)
+pub struct RsvpRequest { status: str }
+
+@derive(std.Json)
+pub struct ConnectMailboxRequest { provider: str, email: str, credentials: str, scopes: Vec<str> }
+
+@derive(std.Json)
+pub struct MailAccountsResponse { accounts: Vec<ksocial.mailbox.MailAccountView> }
+
+@derive(std.Json)
+pub struct SyncMailboxRequest { cursor: str, external_id: str, from_address: str, subject: str, body_text: str }
+
+@derive(std.Json)
+pub struct SyncMailboxResponse { synced: u64 }
+
+@derive(std.Json)
+pub struct MailMessagesResponse { messages: Vec<ksocial.mailbox.MailMessage> }
+
+@derive(std.Json)
+pub struct CreateDraftRequest { account_id: str, to_addresses: Vec<str>, subject: str, body_text: str }
+
+@derive(std.Json)
+pub struct UploadUrlRequest { filename: str, content_type: str, size_bytes: u64 }
+
+@derive(std.Json)
+pub struct CompleteUploadRequest { sha256_hex: str, resource_type: str, resource_id: str }
+
+@derive(std.Json)
+pub struct FilesListResponse { files: Vec<ksocial.files.FileRecord> }
+
+// ---- Notifications, Search, AI, Billing, Audit, Console DTOs ----
+
+@derive(std.Json)
+pub struct NotificationsResponse { unread_count: u64, notifications: Vec<ksocial.notifications.Notification> }
+
+@derive(std.Json)
+pub struct SearchResponse { hits: Vec<ksocial.search.SearchHit> }
+
+@derive(std.Json)
+pub struct AiModelsResponse { models: Vec<ksocial.ai.AiModel> }
+
+@derive(std.Json)
+pub struct AiChatRequest { model_id: str, prompt: str, request_id: str, use_rag: bool }
+
+@derive(std.Json)
+pub struct AddKnowledgeRequest { visibility: str, scope_resource_id: str, title: str, content: str }
+
+@derive(std.Json)
+pub struct KnowledgeListResponse { documents: Vec<ksocial.ai.KnowledgeDocument> }
+
+@derive(std.Json)
+pub struct AiUsageResponse { usage: Vec<ksocial.ai.AiUsageEvent> }
+
+@derive(std.Json)
+pub struct PlansResponse { plans: Vec<ksocial.billing.Plan> }
+
+@derive(std.Json)
+pub struct SubscribeRequest { plan_code: str }
+
+@derive(std.Json)
+pub struct SubscribeResponse { subscription: ksocial.billing.Subscription, payment_code: str, invoice_amount: u64 }
+
+@derive(std.Json)
+pub struct InvoicesResponse { invoices: Vec<ksocial.billing.Invoice> }
+
+@derive(std.Json)
+pub struct BillingUsageResponse { usage: Vec<ksocial.billing.UsageCounter> }
+
+@derive(std.Json)
+pub struct AuditLogsResponse { logs: Vec<ksocial.audit.AuditLogEntry> }
+
+@derive(std.Json)
+pub struct ToggleProviderRequest { enabled: bool }
+
+@derive(std.Json)
+pub struct CreatePlanRequest { code: str, name: str, price_amount: u64, max_seats: u32, max_storage_mb: u64, monthly_ai_tokens: u64, sso_enabled: bool }
+
+@derive(std.Json)
+pub struct ReconciliationResponse { items: Vec<ksocial.billing.ReconciliationItem> }
+
+@derive(std.Json)
+pub struct RefundRequest { payment_id: str }
+
+@derive(std.Json)
+pub struct UpsertAiProviderRequest { key: str, display_name: str, base_url: str, api_key: str, status: str }
+
+@derive(std.Json)
+pub struct UpsertFlagRequest { enabled: bool, description: str, rollout_percent: u32 }
+
+@derive(std.Json)
+pub struct FlagsResponse { flags: Vec<ksocial.platform_admin.FeatureFlag> }
+
+@derive(std.Json)
+pub struct CreateSupportGrantRequest { tenant_id: str, approved_by_user_id: str, reason: str, duration_seconds: u64 }
+
+@derive(std.Json)
+pub struct OkMessage { status: str }

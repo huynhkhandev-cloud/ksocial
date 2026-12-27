@@ -1,0 +1,600 @@
+namespace ksocial.web
+
+// ---- Messaging Routes ----
+
+pub fn route_create_conversation(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<CreateConversationRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid conversation payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
+            Result.Ok(s.messaging.create_conversation(ctx, body.kind, body.name, body.topic, body.is_private, body.member_ids, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(c) => ok_json(201, c, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_conversations(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:read", cid, now)?
+            Result.Ok(ConversationsResponse { conversations: s.messaging.list_conversations(ctx) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_add_conv_member(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let conv_id = req.param(1) ?? ""
+    let body = match (try req.json<AddConvMemberRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "user_id required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
+            Result.Ok(s.messaging.add_member(ctx, conv_id, body.user_id, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(_) => ok_json(200, OkMessage { status: "added" }, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_remove_conv_member(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let conv_id = req.param(1) ?? ""
+    let target_uid = req.param(2) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
+            Result.Ok(s.messaging.remove_member(ctx, conv_id, target_uid)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_send_message(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let conv_id = req.param(1) ?? ""
+    let body = match (try req.json<SendMessageRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "body required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
+            let msg = s.messaging.send_message(ctx, conv_id, body.client_message_id, body.body, body.attachment_file_ids, now)?
+            let _seq = s.realtime.publish(ctx.tenant_id, conv_id, "message.created", std.json.encode(msg), now)
+            Result.Ok(msg)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(m) => ok_json(201, m, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_messages(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let conv_id = req.param(1) ?? ""
+    let q = raw_query_str(req)
+    let page = ksocial.kernel.parse_page_params(q, 100)
+    let after_seq: u64 = if ksocial.kernel.query_param(q, "afterSeq") is .Some(v) { std.num.parse_u64(v) ?? 0 } else { 0 }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:read", cid, now)?
+            let msgs = s.messaging.list_messages(ctx, conv_id, after_seq, page.limit)?
+            Result.Ok(MessagesResponse { messages: msgs })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_edit_message(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let conv_id = req.param(1) ?? ""
+    let msg_id = req.param(2) ?? ""
+    let body = match (try req.json<EditMessageRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "body required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
+            let msg = s.messaging.edit_message(ctx, conv_id, msg_id, body.body, now)?
+            let _seq = s.realtime.publish(ctx.tenant_id, conv_id, "message.updated", std.json.encode(msg), now)
+            Result.Ok(msg)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(m) => ok_json(200, m, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_delete_message(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let conv_id = req.param(1) ?? ""
+    let msg_id = req.param(2) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
+            s.messaging.delete_message(ctx, conv_id, msg_id, now)?
+            let _seq = s.realtime.publish(ctx.tenant_id, conv_id, "message.deleted", "{\"id\":\"${msg_id}\"}", now)
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_add_reaction(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let conv_id = req.param(1) ?? ""
+    let msg_id = req.param(2) ?? ""
+    let body = match (try req.json<AddReactionRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "emoji required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
+            Result.Ok(s.messaging.add_reaction(ctx, conv_id, msg_id, body.emoji, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(r) => ok_json(201, r, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_remove_reaction(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let conv_id = req.param(1) ?? ""
+    let msg_id = req.param(2) ?? ""
+    let emoji = req.param(3) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
+            Result.Ok(s.messaging.remove_reaction(ctx, conv_id, msg_id, emoji)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_mark_read(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let conv_id = req.param(1) ?? ""
+    let body = match (try req.json<MarkReadRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "seq required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:read", cid, now)?
+            Result.Ok(s.messaging.mark_read(ctx, conv_id, body.seq, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(r) => ok_json(200, r, cid), .Err(e) => err_resp(e, cid) }
+}
+
+// ---- Presence & Realtime SSE Routes ----
+
+pub fn route_set_presence(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<SetPresenceRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "status required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:read", cid, now)?
+            let p = s.realtime.set_presence(ctx, body.status, now)?
+            let _seq = s.realtime.publish(ctx.tenant_id, "", "presence.updated", std.json.encode(p), now)
+            Result.Ok(p)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(p) => ok_json(200, p, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_presence(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:read", cid, now)?
+            Result.Ok(PresenceListResponse { presence: s.realtime.list_active_presence(ctx, now) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_typing(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let conv_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:send", cid, now)?
+            if !s.messaging.is_member(ctx.tenant_id, conv_id, ctx.user_id) {
+                fail ksocial.kernel.AppError.forbidden("not_a_member", "must be a conversation member")
+            }
+            s.realtime.set_typing(ctx, conv_id, now)
+            let _seq = s.realtime.publish(ctx.tenant_id, conv_id, "typing.started", "{\"user_id\":\"${ctx.user_id}\"}", now)
+            Result.Ok(())
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid), .Err(e) => err_resp(e, cid) }
+}
+
+/// GET /v1/orgs/{orgId}/realtime/events?afterSeq=0 (SSE stream filtered by tenant + conversation membership)
+pub fn route_realtime_sse(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let q = raw_query_str(req)
+    let after_seq: u64 = if ksocial.kernel.query_param(q, "afterSeq") is .Some(v) { std.num.parse_u64(v) ?? 0 } else { 0 }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "messaging:read", cid, now)?
+            let allowed = s.messaging.readable_conversation_ids(ctx)
+            let evs = s.realtime.events_for_user(ctx.tenant_id, allowed, after_seq, 100)
+            Result.Ok(ksocial.presence.format_sse_stream(evs))
+        } catch { e => Result.Err(e) }
+    })
+    match res {
+        .Ok(sse) => http.Response.text(200, sse)
+            .with_content_type("text/event-stream; charset=utf-8")
+            .with_added_header("Cache-Control", "no-cache")
+            .with_added_header("X-Correlation-Id", cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+// ---- Meetings & Calendar Routes ----
+
+pub fn route_schedule_meeting(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<ScheduleMeetingRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid meeting payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "meetings:create", cid, now)?
+            let mt = s.meetings.schedule_meeting(ctx, body.title, body.description, body.scheduled_start_at, body.scheduled_end_at, body.invitee_ids, body.recording_consent_required, now)?
+            for uid in body.invitee_ids {
+                let _n = s.notifications.notify(ctx.tenant_id, uid, "meeting_invite", "Meeting invitation", mt.title, "meeting", mt.id, now)
+            }
+            Result.Ok(mt)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(m) => ok_json(201, m, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_meetings(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "meetings:read", cid, now)?
+            Result.Ok(MeetingsResponse { meetings: s.meetings.list_meetings(ctx) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_join_meeting(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let meeting_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "meetings:join", cid, now)?
+            Result.Ok(s.meetings.join_meeting(cfg, ctx, meeting_id, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(g) => ok_json(200, g, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_leave_meeting(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let meeting_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "meetings:join", cid, now)?
+            Result.Ok(s.meetings.leave_meeting(ctx, meeting_id, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_end_meeting(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let meeting_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "meetings:create", cid, now)?
+            Result.Ok(s.meetings.end_meeting(ctx, meeting_id, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(m) => ok_json(200, m, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_cancel_meeting(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let meeting_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "meetings:create", cid, now)?
+            Result.Ok(s.meetings.cancel_meeting(ctx, meeting_id)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(m) => ok_json(200, m, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_create_calendar_event(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<CreateCalendarEventRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid event payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "meetings:create", cid, now)?
+            Result.Ok(s.meetings.create_calendar_event(ctx, body.title, body.description, body.location, body.start_at, body.end_at, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(e) => ok_json(201, e, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_calendar_events(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "meetings:read", cid, now)?
+            Result.Ok(CalendarEventsResponse { events: s.meetings.list_calendar_events(ctx) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_meeting_rsvp(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let meeting_id = req.param(1) ?? ""
+    let body = match (try req.json<RsvpRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "status required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "meetings:read", cid, now)?
+            Result.Ok(s.meetings.rsvp(ctx, meeting_id, body.status)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(_) => ok_json(200, OkMessage { status: "rsvp_updated" }, cid), .Err(e) => err_resp(e, cid) }
+}
+
+// ---- External Mailbox Integration Routes ----
+
+pub fn route_connect_mailbox(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<ConnectMailboxRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid mailbox payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "mail:use", cid, now)?
+            Result.Ok(s.mailbox.connect_account(cfg, ctx, body.provider, body.email, body.credentials, body.scopes, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(201, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_mailboxes(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "mail:use", cid, now)?
+            Result.Ok(MailAccountsResponse { accounts: s.mailbox.list_accounts(ctx) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_disconnect_mailbox(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let acc_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "mail:use", cid, now)?
+            Result.Ok(s.mailbox.disconnect_account(ctx, acc_id)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_sync_mailbox(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let acc_id = req.param(1) ?? ""
+    let body = match (try req.json<SyncMailboxRequest>()) {
+        .Ok(b) => b
+        .Err(_) => SyncMailboxRequest { cursor: "", external_id: "", from_address: "", subject: "", body_text: "" }
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "mail:use", cid, now)?
+            let synced = s.mailbox.sync_account(ctx, acc_id, body.cursor, body.subject, body.from_address, body.body_text, body.external_id, now)?
+            Result.Ok(SyncMailboxResponse { synced })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_mail_messages(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let page = ksocial.kernel.parse_page_params(raw_query_str(req), 100)
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "mail:use", cid, now)?
+            Result.Ok(MailMessagesResponse { messages: s.mailbox.list_messages(ctx, page.limit) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_create_mail_draft(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<CreateDraftRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "invalid draft payload"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "mail:use", cid, now)?
+            Result.Ok(s.mailbox.create_draft(ctx, body.account_id, body.to_addresses, body.subject, body.body_text, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(d) => ok_json(201, d, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_send_mail_draft(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let draft_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "mail:use", cid, now)?
+            Result.Ok(s.mailbox.send_draft(mut s.outbox, cfg, ctx, draft_id, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(d) => ok_json(200, d, cid), .Err(e) => err_resp(e, cid) }
+}
+
+// ---- Files & Presigned Storage Routes ----
+
+pub fn route_request_upload(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let body = match (try req.json<UploadUrlRequest>()) {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "filename and size_bytes required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "files:write", cid, now)?
+            Result.Ok(s.files.request_upload(cfg, ctx, body.filename, body.content_type, body.size_bytes, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(201, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_complete_upload(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let file_id = req.param(1) ?? ""
+    let body = match (try req.json<CompleteUploadRequest>()) {
+        .Ok(b) => b
+        .Err(_) => CompleteUploadRequest { sha256_hex: "", resource_type: "", resource_id: "" }
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "files:write", cid, now)?
+            Result.Ok(s.files.complete_upload(ctx, file_id, body.sha256_hex, body.resource_type, body.resource_id, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(f) => ok_json(200, f, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_list_files(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "files:read", cid, now)?
+            Result.Ok(FilesListResponse { files: s.files.list_files(ctx) })
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_download_file(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let file_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "files:read", cid, now)?
+            Result.Ok(s.files.download_url(cfg, ctx, file_id, now)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(v) => ok_json(200, v, cid), .Err(e) => err_resp(e, cid) }
+}
+
+pub fn route_delete_file(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let org_id = req.param(0) ?? ""
+    let file_id = req.param(1) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        try {
+            let (ctx, _, _) = authorize_tenant(mut s, cfg, req, org_id, "files:write", cid, now)?
+            Result.Ok(s.files.delete_file(ctx, file_id)?)
+        } catch { e => Result.Err(e) }
+    })
+    match res { .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid), .Err(e) => err_resp(e, cid) }
+}

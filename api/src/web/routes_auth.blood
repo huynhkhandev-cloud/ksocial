@@ -1,0 +1,613 @@
+namespace ksocial.web
+
+fn err_resp(err: ksocial.kernel.AppError, cid: str) -> http.Response {
+    ksocial.kernel.to_http_response(err, cid)
+}
+
+fn ok_json<T: std.Json>(status: u16, body: T, cid: str) -> http.Response {
+    http.Response.json(status, body).with_added_header("X-Correlation-Id", cid)
+}
+
+fn raw_query_str(req: http.Request) -> str {
+    std.text.from_utf8_slice(req.query()) ?? ""
+}
+
+fn req_ua(req: http.Request) -> str {
+    req.header("User-Agent") ?? "unknown"
+}
+
+fn provider_enabled_in_state(state: BackendState, key: str) -> bool {
+    !state.disabled_global_providers.contains(key)
+}
+
+fn resolve_global_provider(cfg: ksocial.platform.AppConfig, state: BackendState, key: str) -> Option<(str, str, str, str, str, str, bool)> {
+    if !provider_enabled_in_state(state, key) { return .None }
+    if key == "google" && cfg.google_client_id != "" {
+        return .Some((
+            "google", "https://accounts.google.com", cfg.google_client_id.clone(), cfg.google_client_secret.clone(),
+            "https://accounts.google.com/o/oauth2/v2/auth", "https://oauth2.googleapis.com/token", false
+        ))
+    }
+    if key == "kauth" && cfg.kauth_client_id != "" {
+        return .Some((
+            "kauth", "https://auth.kwork.io.vn/oidc", cfg.kauth_client_id.clone(), cfg.kauth_client_secret.clone(),
+            "https://auth.kwork.io.vn/oidc/auth", "https://auth.kwork.io.vn/oidc/token", true
+        ))
+    }
+    .None
+}
+
+fn global_jwks_uri(key: str) -> str {
+    if key == "google" { return "https://www.googleapis.com/oauth2/v3/certs" }
+    "https://auth.kwork.io.vn/oidc/jwks"
+}
+
+/// GET /v1/auth/providers
+pub fn route_providers(shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env } {
+    let list: Vec<ProviderInfo> = []
+    for p in enabled_providers() {
+        let enabled = std.sync.Shared.with_mutex(shared, { s => provider_enabled_in_state(s, p.key) })
+        if enabled {
+            list.push(ProviderInfo { key: p.key.clone(), display_name: p.display_name.clone(), kind: "oidc" })
+        }
+    }
+    ok_json(200, ProvidersResponse { providers: list }, cid)
+}
+
+/// POST /v1/auth/discover (AUTH-SSO-007 uniform response + verified domain SSO hint)
+pub fn route_discover(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let parsed = try req.json<DiscoverRequest>()
+    let body = match parsed {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "email is required"), cid)
+    }
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let now = ksocial.kernel.now_unix_seconds()
+    let allowed = std.sync.Shared.with_mutex(shared, { mut s => s.rate_limiter.allow("discover:${ip_h}", 30, 60, now) })
+    if !allowed { return err_resp(ksocial.kernel.AppError.too_many_requests("rate_limited", "too many requests"), cid) }
+    let methods: Vec<str> = ["password"]
+    for p in enabled_providers() {
+        let on = std.sync.Shared.with_mutex(shared, { s => provider_enabled_in_state(s, p.key) })
+        if on { methods.push(p.key.clone()) }
+    }
+    let sso_slug = std.sync.Shared.with_mutex(shared, { s => s.organizations.discover_sso_slug_for_email(body.email) }) ?? ""
+    if sso_slug != "" { methods.push("org_oidc") }
+    ok_json(200, DiscoverResponse { methods, sso_org_slug: sso_slug }, cid)
+}
+
+/// POST /v1/auth/register (UC-AUTH-001, neutral 202 response)
+pub fn route_register(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let parsed = try req.json<RegisterRequest>()
+    let body = match parsed {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "email, password and display_name are required"), cid)
+    }
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if !s.rate_limiter.allow("register:${ip_h}", 20, 60, now) {
+            return Result.Err(ksocial.kernel.AppError.too_many_requests("rate_limited", "too many registration attempts"))
+        }
+        let reg = ksocial.identity.register_with_password(mut s.identity, mut s.outbox, cfg, body.email, body.password, body.display_name, ip_h, ua, cid)
+        if reg is .Ok(outcome) {
+            if outcome.created_user_id is .Some(uid) {
+                let _pt = s.organizations.ensure_personal_tenant(uid, body.display_name, now)
+            }
+        }
+        reg
+    })
+    match res {
+        .Ok(_) => ok_json(202, Health { status: "check_your_email", version: VERSION }, cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// POST /v1/auth/email/verify
+pub fn route_verify_email(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    let parsed = try req.json<VerifyEmailRequest>()
+    let body = match parsed {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "token is required"), cid)
+    }
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        ksocial.identity.verify_email_token(mut s.identity, body.token, ip_h, ua, cid)
+    })
+    match res {
+        .Ok(_) => ok_json(200, OkMessage { status: "verified" }, cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// POST /v1/auth/login (and POST /console/v1/auth/login with `audience="console"`)
+pub fn route_login(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, audience: str, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let parsed = try req.json<LoginRequest>()
+    let body = match parsed {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "email and password are required"), cid)
+    }
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        ksocial.identity.login_with_password(mut s.identity, cfg, body.email, body.password, audience, ip_h, ua, cid)
+    })
+    match res {
+        .Ok(issued) => {
+            let cookie = if audience == "console" {
+                console_session_cookie(issued.session_token, ksocial.identity.CONSOLE_IDLE_SECONDS)
+            } else {
+                session_cookie(issued.session_token, SESSION_SECONDS)
+            }
+            ok_json(200, Health { status: "signed_in", version: VERSION }, cid)
+                .with_added_header("Set-Cookie", cookie)
+                .with_added_header("Set-Cookie", refresh_cookie(issued.refresh_token, SESSION_SECONDS))
+        }
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// POST /v1/auth/logout
+pub fn route_logout(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((sess, user)) {
+            let _ok = s.identity.revoke_session_by_id(user.id, sess.id, "logout", now)
+            s.identity.append_audit(ksocial.identity.make_audit("auth.logout", "succeeded", "", user.id, "", sess.auth_method, ip_h, ua, cid, user.id, "", now))
+        }
+    })
+    http.Response.empty(204)
+        .with_added_header("X-Correlation-Id", cid)
+        .with_added_header("Set-Cookie", clear_session_cookie())
+        .with_added_header("Set-Cookie", clear_refresh_cookie())
+}
+
+/// POST /v1/auth/refresh (AUTH-SESSION-002 rotation + reuse family revocation)
+pub fn route_refresh(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let cookie_hdr = req.header("Cookie") ?? ""
+    let raw_ref = cookie_value(cookie_hdr, REFRESH_COOKIE)
+    if raw_ref is .None {
+        return err_resp(ksocial.kernel.AppError.unauthorized("refresh_invalid", "refresh cookie missing"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let new_ref = ksocial.kernel.random_urlsafe(32)
+    let new_sess = ksocial.kernel.random_urlsafe(32)
+    let presented_h = ksocial.kernel.sha256_hex(raw_ref ?? "")
+    let (status, sess_opt) = std.sync.Shared.with_mutex(shared, { mut s =>
+        let (st, so) = s.identity.rotate_refresh(presented_h, ksocial.kernel.sha256_hex(new_ref), ksocial.kernel.sha256_hex(new_sess), now)
+        if st == ksocial.identity.RefreshStatus.ReuseDetected {
+            s.identity.append_audit(ksocial.identity.make_audit("auth.refresh_reuse", "revoked", "reuse_detected", "", "", "refresh", ip_h, ua, cid, "", "", now))
+        } else if st == ksocial.identity.RefreshStatus.Rotated {
+            if so is .Some(sess) {
+                s.identity.append_audit(ksocial.identity.make_audit("auth.refresh", "succeeded", "", sess.user_id, "", sess.auth_method, ip_h, ua, cid, sess.user_id, "", now))
+            }
+        }
+        (st, so)
+    })
+    if status == ksocial.identity.RefreshStatus.ReuseDetected {
+        return err_resp(ksocial.kernel.AppError.unauthorized("refresh_reuse_detected", "refresh token reuse detected; session family revoked"), cid)
+            .with_added_header("Set-Cookie", clear_session_cookie())
+            .with_added_header("Set-Cookie", clear_refresh_cookie())
+    }
+    if status == ksocial.identity.RefreshStatus.Rotated && sess_opt is .Some(sess) {
+        let access = ksocial.identity.issue_access_token(sess, cfg.session_signing_key, now) ?? ""
+        return ok_json(200, RefreshResponse { status: "rotated", access_token: access }, cid)
+            .with_added_header("Set-Cookie", session_cookie(new_sess, SESSION_SECONDS))
+            .with_added_header("Set-Cookie", refresh_cookie(new_ref, SESSION_SECONDS))
+    }
+    err_resp(ksocial.kernel.AppError.unauthorized("refresh_invalid", "invalid refresh token"), cid)
+}
+
+/// POST /v1/auth/password/forgot (always 202 — AUTH-FR-005)
+pub fn route_forgot_password(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let parsed = try req.json<ForgotPasswordRequest>()
+    let body = match parsed {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "email is required"), cid)
+    }
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let _tok = std.sync.Shared.with_mutex(shared, { mut s =>
+        ksocial.identity.request_password_reset(mut s.identity, mut s.outbox, cfg, body.email, ip_h, ua, cid)
+    })
+    ok_json(202, OkMessage { status: "if_account_exists_email_sent" }, cid)
+}
+
+/// POST /v1/auth/password/reset
+pub fn route_reset_password(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    let parsed = try req.json<ResetPasswordRequest>()
+    let body = match parsed {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "token and new_password are required"), cid)
+    }
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        ksocial.identity.reset_password_with_token(mut s.identity, body.token, body.new_password, ip_h, ua, cid)
+    })
+    match res {
+        .Ok(_) => ok_json(200, OkMessage { status: "password_reset" }, cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// POST /v1/auth/providers/{provider}/start
+pub fn route_oidc_start(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let key = req.param(0) ?? ""
+    let parsed = try req.json<StartRequest>()
+    let return_to = if parsed is .Ok(b) { b.return_to.clone() } else { "/" }
+    if !ksocial.identity.return_to_is_safe(return_to) {
+        return err_resp(ksocial.kernel.AppError.bad_request("invalid_return_to", "return_to must be a same-site path"), cid)
+    }
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        let prov = resolve_global_provider(cfg, s, key)
+        match prov {
+            .Some((pkey, _iss, client_id, _sec, auth_ep, _tok_ep, _sup_iss)) => {
+                let redirect_uri = "${cfg.api_public_url}/v1/auth/providers/${pkey}/callback"
+                ksocial.identity.start_oidc_flow(mut s.identity, cfg, "login", pkey, "", "", auth_ep, client_id, redirect_uri, return_to, ip_h, ua, cid)
+            }
+            .None => Result.Err(ksocial.kernel.AppError.not_found("provider_disabled", "provider is not available"))
+        }
+    })
+    match res {
+        .Ok(started) => ok_json(200, StartResponse { authorization_url: started.authorization_url }, cid)
+            .with_added_header("Set-Cookie", oidc_binding_cookie(started.browser_binding_token))
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// GET /v1/auth/providers/{provider}/callback (Full OIDC code exchange + JWKS validation + session issuance)
+pub fn route_oidc_callback(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+    let cfg = ksocial.platform.load_config()
+    let key = req.param(0) ?? ""
+    let q = raw_query_str(req)
+    let code = ksocial.kernel.query_param(q, "code") ?? ""
+    let state = ksocial.kernel.query_param(q, "state") ?? ""
+    let iss_param = ksocial.kernel.query_param(q, "iss")
+    if code == "" || state == "" {
+        return err_resp(ksocial.kernel.AppError.bad_request("tx_invalid", "code and state are required"), cid)
+    }
+    let bb = cookie_value(req.header("Cookie") ?? "", OIDC_BIND_COOKIE)
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        let prov = resolve_global_provider(cfg, s, key)
+        match prov {
+            .Some((pkey, issuer, client_id, client_secret, _auth_ep, token_ep, sup_iss)) => {
+                ksocial.identity.complete_oidc_login(
+                    mut s.identity, cfg, pkey, issuer, client_id, client_secret,
+                    token_ep, global_jwks_uri(pkey), sup_iss, ["RS256", "EdDSA"],
+                    code, state, iss_param, bb, ip_h, ua, cid,
+                )
+            }
+            .None => Result.Err(ksocial.kernel.AppError.not_found("provider_disabled", "provider is not available"))
+        }
+    })
+    match res {
+        .Ok((issued, return_to)) => {
+            let loc = "${cfg.app_public_url}${return_to}"
+            http.Response.empty(302)
+                .with_added_header("X-Correlation-Id", cid)
+                .with_added_header("Location", loc)
+                .with_added_header("Set-Cookie", session_cookie(issued.session_token, SESSION_SECONDS))
+                .with_added_header("Set-Cookie", refresh_cookie(issued.refresh_token, SESSION_SECONDS))
+                .with_added_header("Set-Cookie", clear_oidc_binding_cookie())
+        }
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// POST /v1/auth/orgs/{orgSlug}/sso/start
+pub fn route_org_sso_start(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let slug = req.param(0) ?? ""
+    let parsed = try req.json<StartRequest>()
+    let return_to = if parsed is .Ok(b) { b.return_to.clone() } else { "/" }
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        let org_opt = s.organizations.find_by_slug(slug)
+        if org_opt is .None { return Result.Err(ksocial.kernel.AppError.not_found("organization_not_found", "organization not found")) }
+        let org = org_opt ?? ksocial.organizations.Organization { id: "", slug: "", name: "", kind: "", status: "", owner_user_id: "", created_at: 0 }
+        let idp_opt = s.organizations.find_active_idp_for_org(org.id)
+        if idp_opt is .None { return Result.Err(ksocial.kernel.AppError.not_found("sso_not_configured", "organization SSO is not enabled")) }
+        let idp = idp_opt ?? ksocial.organizations.OrganizationIdp { id: "", tenant_id: "", name: "", issuer: "", client_id: "", client_secret_enc: "", secret_last4: "", authorization_endpoint: "", token_endpoint: "", jwks_uri: "", redirect_uri: "", allowed_algorithms: [], jit_enabled: false, jit_default_role: "member", last_test_ok_at: 0, status: "", created_at: 0 }
+        let pkey = "org:${org.id}:${idp.id}"
+        ksocial.identity.start_oidc_flow(mut s.identity, cfg, "login", pkey, org.id, "", idp.authorization_endpoint, idp.client_id, idp.redirect_uri, return_to, ip_h, ua, cid)
+    })
+    match res {
+        .Ok(started) => ok_json(200, StartResponse { authorization_url: started.authorization_url }, cid)
+            .with_added_header("Set-Cookie", oidc_binding_cookie(started.browser_binding_token))
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// GET /v1/auth/orgs/{orgSlug}/sso/callback
+pub fn route_org_sso_callback(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+    let cfg = ksocial.platform.load_config()
+    let slug = req.param(0) ?? ""
+    let q = raw_query_str(req)
+    let code = ksocial.kernel.query_param(q, "code") ?? ""
+    let state = ksocial.kernel.query_param(q, "state") ?? ""
+    let iss_param = ksocial.kernel.query_param(q, "iss")
+    if code == "" || state == "" { return err_resp(ksocial.kernel.AppError.bad_request("tx_invalid", "code and state required"), cid) }
+    let bb = cookie_value(req.header("Cookie") ?? "", OIDC_BIND_COOKIE)
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        let org_opt = s.organizations.find_by_slug(slug)
+        if org_opt is .None { return Result.Err(ksocial.kernel.AppError.not_found("organization_not_found", "organization not found")) }
+        let org = org_opt ?? ksocial.organizations.Organization { id: "", slug: "", name: "", kind: "", status: "", owner_user_id: "", created_at: 0 }
+        let idp_opt = s.organizations.find_active_idp_for_org(org.id)
+        if idp_opt is .None { return Result.Err(ksocial.kernel.AppError.not_found("sso_not_configured", "organization SSO not enabled")) }
+        let idp = idp_opt ?? ksocial.organizations.OrganizationIdp { id: "", tenant_id: "", name: "", issuer: "", client_id: "", client_secret_enc: "", secret_last4: "", authorization_endpoint: "", token_endpoint: "", jwks_uri: "", redirect_uri: "", allowed_algorithms: [], jit_enabled: false, jit_default_role: "member", last_test_ok_at: 0, status: "", created_at: 0 }
+        let secret = ksocial.kernel.envelope_decrypt(cfg.master_encryption_key, "org:${org.id}:idp:${idp.id}", idp.client_secret_enc) ?? ""
+        let pkey = "org:${org.id}:${idp.id}"
+        ksocial.identity.complete_oidc_login(
+            mut s.identity, cfg, pkey, idp.issuer, idp.client_id, secret,
+            idp.token_endpoint, idp.jwks_uri, false, idp.allowed_algorithms,
+            code, state, iss_param, bb, ip_h, ua, cid,
+        )
+    })
+    match res {
+        .Ok((issued, return_to)) => http.Response.empty(302)
+            .with_added_header("X-Correlation-Id", cid)
+            .with_added_header("Location", "${cfg.app_public_url}${return_to}")
+            .with_added_header("Set-Cookie", session_cookie(issued.session_token, SESSION_SECONDS))
+            .with_added_header("Set-Cookie", refresh_cookie(issued.refresh_token, SESSION_SECONDS))
+            .with_added_header("Set-Cookie", clear_oidc_binding_cookie())
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// GET /v1/me
+pub fn route_me(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let found = std.sync.Shared.with_mutex(shared, { mut s => authenticate_request(mut s, cfg, req, "app", now) })
+    if found is .Some((_, user)) {
+        return ok_json(200, MeResponse { id: user.id, email: user.primary_email, display_name: user.display_name }, cid)
+    }
+    err_resp(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"), cid)
+}
+
+/// GET /v1/me/identities
+pub fn route_me_identities(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+            let has_pwd = s.identity.find_credential(user.id) is .Some(_)
+            let list = s.identity.list_user_identities(user.id)
+            return Result.Ok(IdentitiesResponse { has_password: has_pwd, identities: list })
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res {
+        .Ok(body) => ok_json(200, body, cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// POST /v1/me/identities/{provider}/link/start (AUTH-LINK-001/002)
+pub fn route_link_start(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let key = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((sess, user)) {
+            if !ksocial.identity.session_has_recent_auth(sess, now) {
+                return Result.Err(ksocial.kernel.AppError.unauthorized("recent_auth_required", "recent authentication required"))
+            }
+            let prov = resolve_global_provider(cfg, s, key)
+            return match prov {
+                .Some((pkey, _iss, client_id, _sec, auth_ep, _tok_ep, _sup)) => {
+                    let redirect_uri = "${cfg.api_public_url}/v1/me/identities/${pkey}/link/callback"
+                    ksocial.identity.start_oidc_flow(mut s.identity, cfg, "link", pkey, "", user.id, auth_ep, client_id, redirect_uri, "/security", ip_h, ua, cid)
+                }
+                .None => Result.Err(ksocial.kernel.AppError.not_found("provider_disabled", "provider is not available"))
+            }
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res {
+        .Ok(started) => ok_json(200, StartResponse { authorization_url: started.authorization_url }, cid)
+            .with_added_header("Set-Cookie", oidc_binding_cookie(started.browser_binding_token))
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// GET /v1/me/identities/{provider}/link/callback
+pub fn route_link_callback(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random, http.Client } {
+    let cfg = ksocial.platform.load_config()
+    let key = req.param(0) ?? ""
+    let q = raw_query_str(req)
+    let code = ksocial.kernel.query_param(q, "code") ?? ""
+    let state = ksocial.kernel.query_param(q, "state") ?? ""
+    if code == "" || state == "" { return err_resp(ksocial.kernel.AppError.bad_request("link_transaction_invalid", "code and state required"), cid) }
+    let bb = cookie_value(req.header("Cookie") ?? "", OIDC_BIND_COOKIE)
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((sess, _user)) {
+            let prov = resolve_global_provider(cfg, s, key)
+            return match prov {
+                .Some((pkey, issuer, client_id, client_secret, _auth_ep, token_ep, _sup)) => {
+                    let id_tok_res = ksocial.identity.exchange_authorization_code(token_ep, client_id, client_secret, code, "${cfg.api_public_url}/v1/me/identities/${pkey}/link/callback", "")
+                    match id_tok_res {
+                        .Ok(id_tok) => {
+                            let hdr_res = try jwt.peek_raw_header_with(id_tok)
+                            let kid = match hdr_res { .Ok(h) => h.kid ?? "", .Err(_) => "" }
+                            let jwk_res = ksocial.identity.resolve_jwk_with_refresh(mut s.identity.jwks_cache, pkey, global_jwks_uri(pkey), kid, now)
+                            match jwk_res {
+                                .Ok(jwk) => {
+                                    let exp = ksocial.identity.ExpectedClaims { issuer: issuer.clone(), client_id: client_id.clone(), nonce: "", now, skew_seconds: 60 }
+                                    match ksocial.identity.verify_id_token_with_jwk(id_tok, jwk, ["RS256", "EdDSA"], exp) {
+                                        .Ok(verified) => ksocial.identity.complete_link_identity(mut s.identity, mut s.outbox, cfg, sess, pkey, verified, state, bb, ip_h, ua, cid)
+                                        .Err(_) => Result.Err(ksocial.kernel.AppError.bad_request("token_invalid", "invalid provider ID token"))
+                                    }
+                                }
+                                .Err(_) => Result.Err(ksocial.kernel.AppError.bad_request("token_invalid", "unable to verify provider key"))
+                            }
+                        }
+                        .Err(_) => Result.Err(ksocial.kernel.AppError.bad_request("token_invalid", "provider token exchange failed"))
+                    }
+                }
+                .None => Result.Err(ksocial.kernel.AppError.not_found("provider_disabled", "provider is not available"))
+            }
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res {
+        .Ok(rec) => ok_json(200, rec, cid).with_added_header("Set-Cookie", clear_oidc_binding_cookie())
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// DELETE /v1/me/identities/{identityId}
+pub fn route_unlink_identity(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let identity_id = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((sess, _user)) {
+            return ksocial.identity.unlink_identity(mut s.identity, mut s.outbox, cfg, sess, identity_id, false, ip_h, ua, cid)
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res {
+        .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// GET /v1/me/sessions
+pub fn route_me_sessions(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((cur, user)) {
+            let list: Vec<SessionSummary> = []
+            for sess in s.identity.list_user_sessions(user.id, now) {
+                list.push(SessionSummary {
+                    id: sess.id.clone(), audience: sess.audience.clone(), auth_method: sess.auth_method.clone(),
+                    auth_time: sess.auth_time, last_seen_at: sess.last_seen_at, user_agent: sess.user_agent.clone(),
+                    is_current: sess.id == cur.id
+                })
+            }
+            return Result.Ok(SessionsResponse { sessions: list })
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res {
+        .Ok(body) => ok_json(200, body, cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// DELETE /v1/me/sessions/{sessionId}
+pub fn route_revoke_session(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let sid = req.param(0) ?? ""
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((cur, user)) {
+            if !ksocial.identity.session_has_recent_auth(cur, now) {
+                return Result.Err(ksocial.kernel.AppError.unauthorized("recent_auth_required", "recent authentication required"))
+            }
+            if !s.identity.revoke_session_by_id(user.id, sid, "user_revoked", now) {
+                return Result.Err(ksocial.kernel.AppError.not_found("session_not_found", "session not found"))
+            }
+            s.identity.append_audit(ksocial.identity.make_audit("auth.session.revoke", "succeeded", "", user.id, "", cur.auth_method, ip_h, ua, cid, user.id, "", now))
+            return Result.Ok(())
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res {
+        .Ok(_) => http.Response.empty(204).with_added_header("X-Correlation-Id", cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// POST /v1/me/sessions/revoke-others
+pub fn route_revoke_other_sessions(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((cur, user)) {
+            if !ksocial.identity.session_has_recent_auth(cur, now) {
+                return Result.Err(ksocial.kernel.AppError.unauthorized("recent_auth_required", "recent authentication required"))
+            }
+            let _n = s.identity.revoke_other_sessions(user.id, cur.id, "revoke_others", now)
+            s.identity.append_audit(ksocial.identity.make_audit("auth.session.revoke", "succeeded", "revoke_others", user.id, "", cur.auth_method, ip_h, ua, cid, user.id, "", now))
+            return Result.Ok(())
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res {
+        .Ok(_) => ok_json(200, OkMessage { status: "revoked_others" }, cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// POST /v1/me/password
+pub fn route_change_password(mut req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let cfg = ksocial.platform.load_config()
+    let parsed = try req.json<ChangePasswordRequest>()
+    let body = match parsed {
+        .Ok(b) => b
+        .Err(_) => return err_resp(ksocial.kernel.AppError.bad_request("invalid_request", "current_password and new_password are required"), cid)
+    }
+    let now = ksocial.kernel.now_unix_seconds()
+    let ip_h = ksocial.platform.client_ip_hash(req)
+    let ua = req_ua(req)
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((cur, _user)) {
+            return ksocial.identity.change_password(mut s.identity, cur, body.current_password, body.new_password, ip_h, ua, cid)
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res {
+        .Ok(_) => ok_json(200, OkMessage { status: "password_updated" }, cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}
+
+/// GET /v1/me/security-activity
+pub fn route_security_activity(req: http.Request, shared: std.sync.Shared<std.sync.Mutex<BackendState>>, cid: str) -> http.Response needs { std.sys.Env, std.sys.Clock } {
+    let cfg = ksocial.platform.load_config()
+    let page = ksocial.kernel.parse_page_params(raw_query_str(req), 100)
+    let now = ksocial.kernel.now_unix_seconds()
+    let res = std.sync.Shared.with_mutex(shared, { mut s =>
+        if authenticate_request(mut s, cfg, req, "app", now) is .Some((_, user)) {
+            return Result.Ok(SecurityActivityResponse { events: s.identity.user_audit_events(user.id, page.limit) })
+        }
+        Result.Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    })
+    match res {
+        .Ok(body) => ok_json(200, body, cid)
+        .Err(e) => err_resp(e, cid)
+    }
+}

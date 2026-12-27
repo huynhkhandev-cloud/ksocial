@@ -1,0 +1,190 @@
+namespace ksocial.web
+
+/// Unified modular-monolith state container holding each module's isolated store (ADR-001).
+/// Each module's HTTP handler accesses ONLY its module's public application interface.
+pub struct BackendState {
+    identity: ksocial.identity.IdentityStore
+    authorization: ksocial.authorization.AuthorizationStore
+    organizations: ksocial.organizations.OrganizationStore
+    profiles: ksocial.profiles.ProfileStore
+    messaging: ksocial.messaging.MessagingStore
+    realtime: ksocial.presence.RealtimeBroker
+    meetings: ksocial.meetings.MeetingsStore
+    mailbox: ksocial.mailbox.MailboxStore
+    files: ksocial.files.FilesStore
+    notifications: ksocial.notifications.NotificationStore
+    ai: ksocial.ai.AiStore
+    billing: ksocial.billing.BillingStore
+    audit: ksocial.audit.AuditStore
+    platform_admin: ksocial.platform_admin.PlatformAdminStore
+    outbox: ksocial.platform.OutboxStore
+    rate_limiter: ksocial.platform.RateLimiter
+    idempotency: ksocial.platform.IdempotencyStore
+    disabled_global_providers: Vec<str>
+}
+
+pub fn BackendState.empty() -> BackendState {
+    BackendState {
+        identity: ksocial.identity.IdentityStore.empty()
+        authorization: ksocial.authorization.AuthorizationStore.new()
+        organizations: ksocial.organizations.OrganizationStore.new()
+        profiles: ksocial.profiles.ProfileStore.new()
+        messaging: ksocial.messaging.MessagingStore.new()
+        realtime: ksocial.presence.RealtimeBroker.new()
+        meetings: ksocial.meetings.MeetingsStore.new()
+        mailbox: ksocial.mailbox.MailboxStore.new()
+        files: ksocial.files.FilesStore.new()
+        notifications: ksocial.notifications.NotificationStore.new()
+        ai: ksocial.ai.AiStore.new()
+        billing: ksocial.billing.BillingStore.new()
+        audit: ksocial.audit.AuditStore.new()
+        platform_admin: ksocial.platform_admin.PlatformAdminStore.new()
+        outbox: ksocial.platform.OutboxStore.new()
+        rate_limiter: ksocial.platform.RateLimiter.new()
+        idempotency: ksocial.platform.IdempotencyStore.new()
+        disabled_global_providers: []
+    }
+}
+
+/// Execute scheduled background maintenance jobs (outbox email relay, token retention, subscription expiry).
+pub fn run_maintenance_jobs(
+    mut state: BackendState,
+    cfg: ksocial.platform.AppConfig,
+    now: u64,
+) -> (u64, u64, u64) needs { http.Client } {
+    let relayed: u64 = 0
+    let due = state.outbox.due_records(now)
+    for rec in due {
+        if rec.event_type == "mail.transactional_queued.v1" || rec.event_type == "mail.draft_sent.v1" {
+            if cfg.cloudflare_account_id != "" && cfg.cloudflare_email_token != "" {
+                let parsed: Option<ksocial.mail.OutgoingEmail> = try std.json.decode<ksocial.mail.OutgoingEmail>(rec.payload_json)
+                if parsed is .Some(email) {
+                    let sent: Option<()> = try ksocial.mail.send(cfg.cloudflare_account_id, cfg.cloudflare_email_token, email)
+                    if sent is .Some(_) {
+                        state.outbox.mark_delivered(rec.id)
+                        relayed = relayed + 1
+                    } else {
+                        state.outbox.mark_failed(rec.id, "cloudflare_send_failed", now)
+                    }
+                } else {
+                    state.outbox.mark_failed(rec.id, "malformed_email_payload", now)
+                }
+            } else {
+                // Local dev without Cloudflare credentials: mark delivered as no-op
+                state.outbox.mark_delivered(rec.id)
+                relayed = relayed + 1
+            }
+        } else {
+            state.outbox.mark_delivered(rec.id)
+            relayed = relayed + 1
+        }
+    }
+    let cleaned_tx = state.identity.cleanup_expired(now)
+    let expired_subs = state.billing.expire_overdue_subscriptions(now)
+    (relayed, cleaned_tx, expired_subs)
+}
+
+/// Resolve authenticated session & active user from Cookie (or Bearer access token).
+pub fn authenticate_request(
+    mut state: BackendState,
+    cfg: ksocial.platform.AppConfig,
+    req: http.Request,
+    expected_audience: str,
+    now: u64,
+) -> Option<(ksocial.identity.SessionRecord, ksocial.identity.User)> {
+    let cookie_name = if expected_audience == "console" { CONSOLE_SESSION_COOKIE } else { SESSION_COOKIE }
+    let header = req.header("Cookie") ?? ""
+    if cookie_value(header, cookie_name) is .Some(tok) {
+        let th = ksocial.kernel.sha256_hex(tok)
+        if state.identity.find_active_session_by_token_hash(th, now) is .Some(sess) {
+            if sess.audience == expected_audience {
+                if state.identity.find_user_by_id(sess.user_id) is .Some(user) {
+                    if user.status == "active" {
+                        return .Some((sess, user))
+                    }
+                }
+            }
+        }
+    }
+    if req.bearer() is .Some(bearer) {
+        if ksocial.identity.verify_access_token(bearer, cfg.session_signing_key, expected_audience, now) is .Some(claims) {
+            // Always verify server-side session & user status (T-SES-002)
+            for s in state.identity.list_user_sessions(claims.sub, now) {
+                if s.id == claims.sid && s.audience == expected_audience {
+                    if state.identity.find_user_by_id(claims.sub) is .Some(user) {
+                        if user.status == "active" {
+                            return .Some((ksocial.identity.clone_session(s), user))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolve verified tenant context (`ORG-FR-001` / `BR-005`) and enforce organization SSO policy (`T-SSO-001`).
+pub fn authorize_tenant(
+    mut state: BackendState,
+    cfg: ksocial.platform.AppConfig,
+    req: http.Request,
+    org_id: str,
+    required_permission: str,
+    correlation_id: str,
+    now: u64,
+) -> Result<(ksocial.kernel.TenantContext, ksocial.identity.SessionRecord, ksocial.identity.User), ksocial.kernel.AppError> {
+    let auth_opt = authenticate_request(mut state, cfg, req, "app", now)
+    if auth_opt is .None {
+        return .Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    }
+    let (sess, user) = match auth_opt {
+        .Some(pair) => pair
+        .None => return .Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "sign in required"))
+    }
+    let ctx = state.organizations.verify_tenant_context(user.id, org_id, correlation_id)?
+    state.organizations.check_sso_policy(org_id, ctx.role, sess)?
+    if required_permission != "" {
+        if !state.authorization.can_in_tenant(org_id, user.id, ctx.role, required_permission, now) {
+            return .Err(ksocial.kernel.AppError.forbidden("forbidden", "missing required permission: ${required_permission}"))
+        }
+    }
+    .Ok((ctx, sess, user))
+}
+
+/// Authorize a `/console/v1` request: requires console audience, `is_platform_admin`, MFA, and platform permission (AUTH-SESSION-007, BR-006).
+pub fn authorize_console(
+    mut state: BackendState,
+    cfg: ksocial.platform.AppConfig,
+    req: http.Request,
+    required_permission: str,
+    now: u64,
+) -> Result<(ksocial.identity.SessionRecord, ksocial.identity.User), ksocial.kernel.AppError> {
+    let auth_opt = authenticate_request(mut state, cfg, req, "console", now)
+    if auth_opt is .None {
+        return .Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "console sign in required"))
+    }
+    let (sess, user) = match auth_opt {
+        .Some(pair) => pair
+        .None => return .Err(ksocial.kernel.AppError.unauthorized("unauthenticated", "console sign in required"))
+    }
+    let has_mfa = ksocial.identity.session_has_mfa(sess)
+    if !ksocial.authorization.can_in_platform(user.is_platform_admin, has_mfa, sess.audience, required_permission) {
+        return .Err(ksocial.kernel.AppError.forbidden("console_forbidden", "platform admin permission and MFA required"))
+    }
+    .Ok((sess, user))
+}
+
+test "maintenance jobs relay outbox via cloudflare stub" {
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/client/v4/accounts/acc1/email/sending/send", 200, r#"{"success":true}"#)
+        let st = BackendState.empty()
+        let cfg = ksocial.platform.load_config()
+        cfg.cloudflare_account_id = "acc1"
+        cfg.cloudflare_email_token = "tok1"
+        let mail = ksocial.mail.verification_email("u@example.com", "no-reply@example.com", "https://app/v")
+        ksocial.identity.enqueue_email(mut st.outbox, "u1", mail, 100)
+        let (relayed, _tx, _subs) = run_maintenance_jobs(mut st, cfg, 100)
+        assert relayed == 1
+        assert st.outbox.due_records(101).len() == 0
+    }
+}

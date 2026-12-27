@@ -1,14 +1,19 @@
 namespace ksocial
 
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
-    provide { std.sys.Host, ksocial.web.App.Ksocial } {
-        std.sys.Stdio.eprintln("ksocial api listening on http://127.0.0.1:8080")
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), ksocial.web.App.Ksocial } {
+        let cfg = ksocial.platform.load_config()
+        if ksocial.platform.validate_production_config(cfg) is .Some(msg) {
+            std.sys.Stdio.eprintln("ksocial config error: ${msg}")
+            return
+        }
+        std.sys.Stdio.eprintln("ksocial api v${ksocial.web.VERSION} listening on http://127.0.0.1:8080 (env=${cfg.environment})")
         http.serve(8080)?
     }
 }
 
 test "health endpoint answers ok" {
-    provide { std.sys.Host, ksocial.web.App.Ksocial } {
+    provide { std.sys.Host, http.Client.Stub(.empty()), ksocial.web.App.Ksocial } {
         let res = http.call(.Get, "/healthz")
         assert res.status == 200
     }
